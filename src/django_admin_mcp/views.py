@@ -1,0 +1,267 @@
+import contextlib
+import json
+import logging
+from typing import Any
+from urllib.parse import urlsplit
+
+from django.contrib import admin
+from django.contrib.admin import AdminSite
+from django.contrib.auth import authenticate
+from django.core.exceptions import DisallowedHost
+from django.http import HttpRequest, HttpResponse, HttpResponseBase, JsonResponse
+from django.middleware.csrf import CsrfViewMiddleware
+from django.utils.decorators import method_decorator
+from django.views import View
+from django.views.decorators.csrf import csrf_exempt
+
+from . import __version__
+from . import protocol as p
+from .conf import get_setting
+from .tools import SPECS_BY_NAME, AdminTools, ToolError
+
+logger = logging.getLogger(__name__)
+
+JSON_TYPES = ("application/json", "application/*", "*/*")
+
+
+def _csrf_get_response(request: HttpRequest) -> HttpResponse:
+    return HttpResponse()
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class AdminMCPView(View):
+    """MCP Streamable HTTP endpoint that exposes an admin site as tools.
+
+    ``csrf_exempt`` only lets bearer-token requests through; session-authenticated
+    requests are still checked by Django's CSRF middleware logic.
+    """
+
+    admin_site: AdminSite = admin.site
+    http_method_names = ("post", "get", "delete", "options")
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        """No server-initiated SSE stream is offered."""
+        return self._method_not_allowed()
+
+    def delete(self, request: HttpRequest) -> HttpResponse:
+        """Sessions are not tracked, so there is nothing to terminate."""
+        return self._method_not_allowed()
+
+    def _method_not_allowed(self) -> HttpResponse:
+        response = HttpResponse(status=405)
+        response["Allow"] = "POST"
+        return response
+
+    def post(self, request: HttpRequest) -> HttpResponseBase:
+        """Handle one JSON-RPC message."""
+        request_id: Any = None
+        try:
+            self._check_origin(request)
+            self._check_headers(request)
+            message = self._parse(request)
+            request_id = message.get("id")
+            if "method" not in message:
+                return HttpResponse(status=202)
+
+            version, stateless = self._protocol_version(request, message)
+            self._authenticate(request)
+            if request_id is None:
+                return HttpResponse(status=202)
+
+            result = self._dispatch(request, message, version, stateless=stateless)
+        except p.ProtocolError as exc:
+            return JsonResponse(p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status)
+
+        if stateless:
+            result.setdefault("resultType", "complete")
+            result.setdefault("_meta", {})[p.META_SERVER_INFO] = self._server_info()
+
+        response = JsonResponse(p.result_body(request_id, result))
+        if not stateless:
+            response["MCP-Protocol-Version"] = version
+
+        return response
+
+    def _check_origin(self, request: HttpRequest) -> None:
+        origin = request.headers.get("Origin")
+        if origin is None:
+            return
+
+        allowed = set(get_setting("ALLOWED_ORIGINS"))
+        with contextlib.suppress(DisallowedHost):
+            allowed.add(f"{request.scheme}://{request.get_host()}")
+
+        parts = urlsplit(origin)
+        if f"{parts.scheme}://{parts.netloc}" not in allowed:
+            raise p.ProtocolError(p.FORBIDDEN, "Origin not allowed.", status=403)
+
+    def _check_headers(self, request: HttpRequest) -> None:
+        content_type = request.content_type or ""
+        if content_type != "application/json":
+            raise p.ProtocolError(p.INVALID_REQUEST, "Content-Type must be application/json.", status=415)
+
+        accept = request.headers.get("Accept")
+        if accept and not any(media in accept for media in JSON_TYPES):
+            raise p.ProtocolError(p.INVALID_REQUEST, "Client must accept application/json.", status=406)
+
+    def _parse(self, request: HttpRequest) -> dict[str, Any]:
+        try:
+            message = json.loads(request.body)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise p.ProtocolError(p.PARSE_ERROR, "Parse error.", status=400) from exc
+
+        if isinstance(message, list):
+            raise p.ProtocolError(p.INVALID_REQUEST, "Batch requests are not supported.", status=400)
+
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            raise p.ProtocolError(p.INVALID_REQUEST, "Invalid JSON-RPC message.", status=400)
+
+        if "method" in message and not isinstance(message["method"], str):
+            raise p.ProtocolError(p.INVALID_REQUEST, "Invalid JSON-RPC method.", status=400)
+
+        if "params" in message and not isinstance(message["params"], dict):
+            raise p.ProtocolError(p.INVALID_PARAMS, "Params must be an object.", status=400)
+
+        return message
+
+    def _protocol_version(self, request: HttpRequest, message: dict[str, Any]) -> tuple[str, bool]:
+        header = request.headers.get("MCP-Protocol-Version")
+        meta = (message.get("params") or {}).get("_meta") or {}
+        meta_version = meta.get(p.META_PROTOCOL_VERSION) if isinstance(meta, dict) else None
+        if header is not None and header not in p.SUPPORTED_VERSIONS:
+            raise p.ProtocolError(
+                p.UNSUPPORTED_PROTOCOL_VERSION,
+                f"Unsupported protocol version {header!r}.",
+                status=400,
+                data={"supported": list(p.SUPPORTED_VERSIONS)},
+            )
+
+        if meta_version is not None or header == p.STATELESS_VERSION:
+            if meta_version not in p.SUPPORTED_VERSIONS:
+                raise p.ProtocolError(
+                    p.UNSUPPORTED_PROTOCOL_VERSION,
+                    f"Unsupported protocol version {meta_version!r}.",
+                    status=400,
+                    data={"supported": list(p.SUPPORTED_VERSIONS)},
+                )
+
+            if header != meta_version:
+                raise p.ProtocolError(
+                    p.HEADER_MISMATCH,
+                    "MCP-Protocol-Version header does not match the request _meta protocol version.",
+                    status=400,
+                )
+
+            return str(meta_version), meta_version == p.STATELESS_VERSION
+
+        if message.get("method") == "initialize":
+            requested = (message.get("params") or {}).get("protocolVersion")
+            return p.negotiate_session_version(requested), False
+
+        return header or p.DEFAULT_HEADERLESS_VERSION, False
+
+    def _authenticate(self, request: HttpRequest) -> None:
+        authorization = request.headers.get("Authorization", "")
+        scheme, _, credentials = authorization.partition(" ")
+        if scheme.lower() == "bearer":
+            user = authenticate(request, mcp_token=credentials.strip())
+            if user is None:
+                raise p.ProtocolError(p.UNAUTHORIZED, "Invalid access token.", status=401)
+
+            request.user = user
+        else:
+            if not request.user.is_authenticated:
+                raise p.ProtocolError(p.UNAUTHORIZED, "Authentication required.", status=401)
+
+            csrf_failure = CsrfViewMiddleware(_csrf_get_response).process_view(request, None, (), {})  # type: ignore[arg-type]
+            if csrf_failure is not None:
+                raise p.ProtocolError(p.FORBIDDEN, "CSRF verification failed.", status=403)
+
+        if not self.admin_site.has_permission(request):
+            raise p.ProtocolError(p.FORBIDDEN, "Admin access required.", status=403)
+
+    def _server_info(self) -> dict[str, str]:
+        return {"name": str(get_setting("SERVER_NAME")), "version": __version__}
+
+    def _capabilities(self) -> dict[str, Any]:
+        return {"tools": {"listChanged": False}}
+
+    def _dispatch(
+        self, request: HttpRequest, message: dict[str, Any], version: str, *, stateless: bool
+    ) -> dict[str, Any]:
+        method = message["method"]
+        params = message.get("params") or {}
+        instructions = get_setting("INSTRUCTIONS")
+        result: dict[str, Any]
+        if method == "initialize" and not stateless:
+            result = {
+                "protocolVersion": version,
+                "capabilities": self._capabilities(),
+                "serverInfo": self._server_info(),
+            }
+            if instructions:
+                result["instructions"] = instructions
+
+        elif method == "ping" and not stateless:
+            result = {}
+        elif method == "server/discover":
+            result = {
+                "supportedVersions": list(p.SUPPORTED_VERSIONS),
+                "capabilities": self._capabilities(),
+                "ttlMs": 0,
+                "cacheScope": "private",
+            }
+            if instructions:
+                result["instructions"] = instructions
+
+        elif method == "tools/list":
+            result = {"tools": AdminTools(self.admin_site, request).list_tools()}
+            if stateless:
+                result.update({"ttlMs": 0, "cacheScope": "private"})
+
+        elif method == "tools/call":
+            result = self._call_tool(request, params)
+        else:
+            raise p.ProtocolError(p.METHOD_NOT_FOUND, f"Method not found: {method}.")
+
+        return result
+
+    def _call_tool(self, request: HttpRequest, params: dict[str, Any]) -> dict[str, Any]:
+        name = params.get("name")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+
+        if not isinstance(name, str) or not isinstance(arguments, dict):
+            raise p.ProtocolError(p.INVALID_PARAMS, "Invalid tool call parameters.")
+
+        tools = AdminTools(self.admin_site, request)
+        if name not in SPECS_BY_NAME or name not in {tool["name"] for tool in tools.list_tools()}:
+            raise p.ProtocolError(p.INVALID_PARAMS, f"Unknown tool: {name}.")
+
+        try:
+            structured = tools.call(name, arguments)
+        except ToolError as exc:
+            error: dict[str, Any] = {"error": exc.message}
+            if exc.details is not None:
+                error["details"] = exc.details
+
+            return {
+                "content": [{"type": "text", "text": json.dumps(error, ensure_ascii=False)}],
+                "structuredContent": error,
+                "isError": True,
+            }
+        except Exception:
+            logger.exception("Admin MCP tool %s failed", name)
+            error = {"error": "Internal error while running the tool."}
+            return {
+                "content": [{"type": "text", "text": json.dumps(error)}],
+                "structuredContent": error,
+                "isError": True,
+            }
+
+        return {
+            "content": [{"type": "text", "text": json.dumps(structured, ensure_ascii=False)}],
+            "structuredContent": structured,
+            "isError": False,
+        }
