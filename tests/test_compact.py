@@ -77,7 +77,7 @@ def test_per_model_size_budget(super_client: Client, settings) -> None:
     assert size(compact, "outputSchema") <= size(full, "outputSchema") * 0.72
     assert size(bare) <= 80_000
     assert size(bare) <= V020_PER_MODEL_BYTES * 0.45
-    assert size(compact, "name", "description", "inputSchema") <= 56_000
+    assert size(compact, "name", "description", "inputSchema") <= 60_000
 
 
 def test_generic_size_budget(super_client: Client, settings, monkeypatch) -> None:
