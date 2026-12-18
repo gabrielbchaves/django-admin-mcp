@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Exempt the MCP and OAuth views from `LoginRequiredMiddleware`, which redirected MCP clients to the login page instead of answering 401 with the OAuth metadata. The views keep authenticating every request themselves.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added
