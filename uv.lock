@@ -242,7 +242,6 @@ wheels = [
 
 [[package]]
 name = "django-mcp-admin"
-version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "django" },

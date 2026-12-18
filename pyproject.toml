@@ -1,6 +1,6 @@
 [project]
 name = "django-mcp-admin"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Expose the Django admin as a Model Context Protocol (MCP) server, with the same login and permissions"
 readme = "README.md"
 license = "MIT"
@@ -51,11 +51,14 @@ dev = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.10.2,<0.11.0"]
-build-backend = "uv_build"
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
 
-[tool.uv.build-backend]
-module-name = "django_mcp_admin"
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/django_mcp_admin"]
 
 [tool.mypy]
 plugins = ["mypy_django_plugin.main"]
