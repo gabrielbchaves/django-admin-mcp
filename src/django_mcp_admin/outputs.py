@@ -148,7 +148,11 @@ DESCRIBE_MODEL = obj(
                                     }
                                 ),
                             },
-                            "Available choices (at most 50).",
+                            "Available choices right now (at most 50).",
+                        ),
+                        "static": d(
+                            BOOL,
+                            "Whether the choices are fixed; otherwise they are read from the current data.",
                         ),
                     }
                 ),

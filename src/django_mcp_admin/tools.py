@@ -7,6 +7,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from django.contrib.admin.exceptions import DisallowedModelAdminLookup
+from django.contrib.admin.filters import (
+    AllValuesFieldListFilter,
+    BooleanFieldListFilter,
+    ChoicesFieldListFilter,
+    DateFieldListFilter,
+    EmptyFieldListFilter,
+    FieldListFilter,
+    RelatedFieldListFilter,
+    SimpleListFilter,
+)
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION, LogEntry
 from django.contrib.admin.options import IncorrectLookupParameters
@@ -61,7 +71,7 @@ from .readschema import (
     schema_digest,
 )
 from .responses import ResponseTooLargeError, describe_response
-from .schema import editable_fields, form_schema, pk_schema
+from .schema import editable_fields, form_schema, model_field_schema, pk_schema
 from .serialization import (
     dump_json,
     field_value,
@@ -103,7 +113,24 @@ UNAVAILABLE_REASONS = {
     "update": "Needs change permission.",
     "bulk_edit": "Needs change permission and `list_editable` columns.",
 }
+FILTER_VALUE_TYPES = ["string", "integer", "number", "boolean"]
+DATE_FORMATS = {"DateTimeField": "date-time", "DateField": "date"}
+IS_NULL_SCHEMA: dict[str, Any] = {
+    "enum": ["True", "False"],
+    "description": "`True` keeps the objects without a value, `False` those with one.",
+}
+STATIC_FILTERS = (BooleanFieldListFilter, ChoicesFieldListFilter, EmptyFieldListFilter, SimpleListFilter)
 DISABLED_REASON = "Disabled by the `DJANGO_MCP_ADMIN` settings or the ModelAdmin `mcp_has_permission` hook."
+
+
+def static_choices(spec: Any) -> bool:
+    """Tell whether the choices of a list filter are fixed rather than read from the current data.
+
+    Choice, boolean and empty-value filters and ``SimpleListFilter`` lookups are fixed; date, related and
+    all-values filters are not. A filter class says otherwise with a ``mcp_static_choices`` attribute.
+    """
+    declared = getattr(spec, "mcp_static_choices", None)
+    return isinstance(spec, STATIC_FILTERS) if declared is None else bool(declared)
 
 
 def action_description(entry: Any, opts: Any) -> str:
@@ -1174,28 +1201,31 @@ class AdminTools:
             for name, entry in model_admin.get_actions(self.request).items()
         ]
 
-    def _filters(self, model_admin: ModelAdmin[Any], changelist: Any) -> list[dict[str, Any]]:
-        filters = []
-        for spec in changelist.filter_specs:
-            choices = []
-            for choice in list(spec.choices(changelist))[:MAX_FILTER_CHOICES]:
-                query = QueryDict(choice["query_string"].lstrip("?"))
-                choices.append(
-                    {
-                        "display": to_json(choice["display"]),
-                        "filters": {key: query[key] for key in query if key not in RESERVED_PARAMS},
-                    }
-                )
-
-            filters.append(
+    def _filter_choices(self, changelist: Any, spec: Any) -> list[dict[str, Any]]:
+        choices = []
+        for choice in list(spec.choices(changelist))[:MAX_FILTER_CHOICES]:
+            query = QueryDict(choice["query_string"].lstrip("?"))
+            choices.append(
                 {
-                    "title": to_json(spec.title),
-                    "parameters": [str(param) for param in spec.expected_parameters()],
-                    "choices": self._label_content_types(model_admin, spec, choices),
+                    "display": to_json(choice["display"]),
+                    "filters": {key: query[key] for key in query if key not in RESERVED_PARAMS},
                 }
             )
 
-        return filters
+        return choices
+
+    def _filters(self, model_admin: ModelAdmin[Any], changelist: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "title": to_json(spec.title),
+                "parameters": [str(param) for param in spec.expected_parameters()],
+                "choices": self._label_content_types(
+                    model_admin, spec, self._filter_choices(changelist, spec)
+                ),
+                "static": static_choices(spec),
+            }
+            for spec in changelist.filter_specs
+        ]
 
     def _describe_extra(self, model_admin: ModelAdmin[Any], label: str, result: dict[str, Any]) -> Any:
         metadata = model_metadata(model_admin.model)
@@ -2002,22 +2032,100 @@ class AdminTools:
         ]
         return f" Read-only: {'; '.join(readonly)}." if readonly else ""
 
-    def _filter_properties(self, model_admin: ModelAdmin[Any], changelist: Any) -> dict[str, Any]:
-        properties: dict[str, Any] = {}
-        for spec in self._filters(model_admin, changelist):
-            for param in spec["parameters"]:
+    def _related_filter_schema(self, model: type[models.Model]) -> dict[str, Any]:
+        label = model._meta.label_lower
+        schema: dict[str, Any] = {
+            "type": ["integer", "string"],
+            "x-related-model": label,
+            "description": f"Primary key of a `{label}` ({model._meta.verbose_name}).",
+        }
+        if model is ContentType:
+            visible = {
+                ContentType.objects.get_for_model(model_admin.model, for_concrete_model=False).pk: name
+                for name, model_admin in self.model_admins.items()
+            }
+            listed = ", ".join(f"{pk} = `{name}`" for pk, name in sorted(visible.items()))
+            schema["description"] += f" Models you can access: {listed}."
+        elif label in self.model_admins and self.model_admins[label].has_view_or_change_permission(
+            self.request
+        ):
+            finder = f"`list_{tool_label(label)}`" if self.per_model else f"`list_objects` on `{label}`"
+            schema["description"] += f" Find values with {finder} or the `autocomplete` tool."
+        else:
+            schema["description"] += " Find values with the `autocomplete` tool."
+
+        return schema
+
+    def _filter_schemas(self, changelist: Any, spec: Any) -> dict[str, dict[str, Any]]:
+        parameters = [str(param) for param in spec.expected_parameters()]
+        field_obj = getattr(spec, "field", None)
+        if static_choices(spec):
+            schemas: dict[str, dict[str, Any]] = {}
+            choices = self._filter_choices(changelist, spec) if spec.has_output() else []
+            for param in parameters:
                 options: dict[str, str] = {}
-                for choice in spec["choices"]:
+                for choice in choices:
                     if param in choice["filters"]:
                         options.setdefault(choice["filters"][param], str(choice["display"]))
 
-                schema: dict[str, Any] = {"title": spec["title"]}
                 if options:
-                    schema["oneOf"] = [{"const": value, "title": text} for value, text in options.items()]
+                    schemas[param] = {
+                        "oneOf": [{"const": value, "title": text} for value, text in options.items()]
+                    }
+                elif param == getattr(spec, "lookup_kwarg_isnull", None):
+                    schemas[param] = dict(IS_NULL_SCHEMA)
                 else:
-                    schema["type"] = ["string", "integer", "number", "boolean"]
+                    schemas[param] = {"type": FILTER_VALUE_TYPES}
 
-                properties[param] = schema
+            return schemas
+
+        if isinstance(spec, DateFieldListFilter):
+            kind = DATE_FORMATS.get(type(field_obj).__name__, "date")
+            bounds = {
+                spec.lookup_kwarg_since: f"Keeps objects on or after this {kind} (inclusive bound).",
+                spec.lookup_kwarg_until: f"Keeps objects before this {kind} (exclusive bound).",
+            }
+            return {
+                param: {"type": "string", "format": kind, "description": bounds[param]}
+                if param in bounds
+                else dict(IS_NULL_SCHEMA)
+                for param in parameters
+            }
+
+        is_null = getattr(spec, "lookup_kwarg_isnull", None)
+        related = (
+            getattr(field_obj, "related_model", None) if isinstance(spec, RelatedFieldListFilter) else None
+        )
+        if related is not None:
+            value = self._related_filter_schema(related)
+        elif isinstance(spec, AllValuesFieldListFilter) and isinstance(field_obj, models.Field):
+            value = {**model_field_schema(field_obj), "description": "Any value of the field."}
+        else:
+            value = {"type": FILTER_VALUE_TYPES}
+
+        return {param: dict(IS_NULL_SCHEMA) if param == is_null else dict(value) for param in parameters}
+
+    def _declared_filter_specs(self, model_admin: ModelAdmin[Any], changelist: Any) -> list[Any]:
+        request = self._sub_request("GET")
+        model = model_admin.model
+        specs = []
+        for item in changelist.list_filter:
+            if callable(item):
+                specs.append(item(request, {}, model, model_admin))
+                continue
+
+            path, filter_class = item if isinstance(item, list | tuple) else (item, FieldListFilter.create)
+            field_obj = path if isinstance(path, models.Field) else get_fields_from_path(model, path)[-1]
+            field_path = field_obj.name if isinstance(path, models.Field) else path
+            specs.append(filter_class(field_obj, request, {}, model, model_admin, field_path=field_path))
+
+        return specs
+
+    def _filter_properties(self, model_admin: ModelAdmin[Any], changelist: Any) -> dict[str, Any]:
+        properties: dict[str, Any] = {}
+        for spec in self._declared_filter_specs(model_admin, changelist):
+            for param, schema in self._filter_schemas(changelist, spec).items():
+                properties[param] = {"title": to_json(spec.title), **schema}
 
         date_hierarchy = model_admin.date_hierarchy
         if date_hierarchy:
@@ -2048,7 +2156,7 @@ class AdminTools:
                 "type": "object",
                 "description": "Change list filters (`list_filter` and date hierarchy).",
                 "properties": filters,
-                "additionalProperties": {"type": ["string", "integer", "number", "boolean"]},
+                "additionalProperties": {"type": FILTER_VALUE_TYPES},
             }
 
         sortable = self._sortable_columns(changelist)
