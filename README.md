@@ -1,8 +1,8 @@
 # django-mcp-admin
 
 A reusable Django app that exposes your Django admin as a [Model Context Protocol](https://modelcontextprotocol.io)
-(MCP) server at `/admin/mcp`, so AI agents and MCP clients can do what a staff user can do in the admin, and
-nothing more.
+(MCP) server at `/admin/mcp`, so AI agents and MCP clients can do what a staff user can do in the admin, behind
+the same permission hooks.
 
 - **Same login, same permissions.** Requests authenticate as a Django user and go through the `AdminSite` and
   `ModelAdmin` permission hooks (`has_permission`, `has_*_permission`, `get_queryset`, `get_actions`, ...).
@@ -81,12 +81,12 @@ arguments are enums of the models the user may use it on, and the write tools ar
 | `list_objects` | Change list (`ChangeList`): `search`, `filters` (any query parameter the admin accepts, including date hierarchy ones such as `published_at__year`), `ordering` (sortable columns), `page`, `page_size` | view or change |
 | `get_object` | Change form fields (fieldsets, readonly fields), inline rows, `view_on_site` URL | view or change on the object |
 | `get_object_history` | History page | view or change on the object |
-| `create_<app>_<model>` | Add form with inlines: `get_form`, `get_formsets_with_inlines`, validation, `save_model`, `save_related`, `log_addition`; prepopulated fields are filled like the admin JavaScript does | add (inline rows: inline permissions) |
+| `create_<app>_<model>` | Add form with inlines: `get_form`, `get_formsets_with_inlines`, validation, `save_model`, `save_related`, `log_addition`; prepopulated fields are filled like the admin JavaScript does | add (inline rows: inline permissions); `UserAdmin` also requires change, like its add view |
 | `update_<app>_<model>` | Change form with inlines, partial update; rows with `pk` change or delete (`DELETE: true`), rows without `pk` are added; `save_as_new` mirrors the *Save as new* button | change on the object (or add, for `save_as_new`) |
 | `bulk_edit_<app>_<model>` | Saving `list_editable` columns on the change list | change |
 | `delete_object` | Delete view: cascades, and refuses protected objects or related objects you cannot delete | delete on the object |
-| `run_action` | Admin actions from `get_actions`. Intermediate pages (such as the `delete_selected` confirmation) come back as `status: page` with the page text and its form fields; call again with `confirm: true` and `form_data`. File responses come back base64-encoded | per action |
-| `autocomplete` | `autocomplete_fields` lookups through the admin autocomplete view; other relation fields (including `raw_id_fields`) search the form field queryset with the related admin's `get_search_results` | add or change |
+| `run_action` | Admin actions from `get_actions`. Intermediate pages (such as the `delete_selected` confirmation) come back as `status: page` with the page text and its form fields; call again with `confirm: true` and `form_data`. File responses come back base64-encoded | view or change (the change list), then per action |
+| `autocomplete` | `autocomplete_fields` lookups through the admin autocomplete view. `raw_id_fields` list the related admin's `get_queryset`. Select fields list the form field queryset, like the rendered `<select>` | add or change; `raw_id_fields` and searching with the related admin's `search_fields` also need view or change on the related model (otherwise the term only matches the labels) |
 | `change_password` | `UserAdmin` password change form (set or disable the password) | change on the user |
 
 Input schemas are generated from the actual form fields: JSON types and formats (email, uri, uuid, date,
@@ -96,7 +96,32 @@ files, regex patterns, `maxLength`, defaults, `help_text`, nullability and `requ
 writable. Files are sent as `{"filename": ..., "content": "<base64>"}` and `null` clears a file.
 
 Results come back as `structuredContent` (matching each tool's `outputSchema`) and as JSON text. Validation
-and permission failures are tool errors (`isError: true`) carrying the form and inline errors.
+and permission failures are tool errors (`isError: true`) carrying the form and inline errors. Password hashes
+are never returned: like the admin, `get_object` and `list_objects` show only the algorithm and a masked summary.
+
+### Restricting what MCP exposes
+
+Every registered model is exposed according to the user's permissions. To expose less:
+
+- `EXCLUDE_MODELS` hides models (`"app_label.model"`) or whole apps (`"app_label"`) from every tool.
+- `EXCLUDE_TOOLS` disables tools by name (`"run_action"`, `"change_password"`, `"create_auth_user"`) or by kind
+  for the per-model ones (`"create"`, `"update"`, `"bulk_edit"`).
+- A `ModelAdmin` can define `mcp_has_permission(request, tool, obj=None)`. It is consulted in addition to the
+  regular permission hooks, with `tool` being one of `describe_model`, `list_objects`, `get_object`,
+  `get_object_history`, `create`, `update`, `bulk_edit`, `delete_object`, `run_action`, `autocomplete` or
+  `change_password`. `obj` is given when the tool acts on one object. Return `False` to deny.
+
+```python
+class InvoiceAdmin(admin.ModelAdmin):
+    def mcp_has_permission(self, request, tool, obj=None):
+        return tool in {"describe_model", "list_objects", "get_object"}
+```
+
+The tools call the `ModelAdmin` hooks, not its views. **Access rules implemented by overriding admin views
+(`add_view`, `change_view`, `changelist_view`, `delete_view`, `history_view`, `user_change_password`, ...) are
+not applied.** The one built-in case, `UserAdmin` requiring the change permission to add users, is mirrored. If
+you enforce rules in views, move them to the permission hooks (`has_*_permission`, `get_queryset`,
+`get_readonly_fields`, `get_form`) or repeat them in `mcp_has_permission`.
 
 ### Not supported
 
@@ -135,11 +160,20 @@ Django:
 - `401` responses carry `WWW-Authenticate: Bearer resource_metadata="..."` (RFC 9728 protected resource metadata).
 - Authorization server metadata (RFC 8414) at `/.well-known/oauth-authorization-server/admin/mcp` (and the
   OpenID-style and path-appended variants).
-- Dynamic client registration (RFC 7591) for public clients with HTTPS, loopback or private-use redirect URIs.
+- Dynamic client registration (RFC 7591) for public clients with HTTPS, loopback HTTP or reverse-DNS private-use
+  (`com.example.app:/callback`) redirect URIs. URIs with credentials, fragments, backslashes or whitespace are
+  rejected, and so are other schemes unless listed in `OAUTH_ALLOWED_REDIRECT_SCHEMES` (for example
+  `["cursor"]` for a client that registers `cursor://...`).
 - Authorization code grant with mandatory PKCE `S256`, `state`, `iss` (RFC 9207) and `resource` (RFC 8707)
   checks. The authorize step sends the user to the **admin login page** (so every configured authentication
-  backend, password validation and login hardening applies), then shows a CSRF-protected consent page.
+  backend, password validation and login hardening applies), then shows a CSRF-protected consent page. Nothing
+  is redirected to the client before a staff user is logged in. Clients that registered themselves are shown
+  as **unverified** on the consent page, together with the host the user will be redirected to.
 - Hashed access tokens (1 hour by default) and rotating refresh tokens (30 days), plus revocation (RFC 7009).
+  Presenting a refresh token or an authorization code a second time revokes every token of that authorization,
+  and an authorization ends after `OAUTH_GRANT_TTL` (90 days) however often it is refreshed.
+- Tokens are bound to the MCP endpoint they were issued for: a token obtained for `/partner-admin/mcp` is
+  rejected at `/admin/mcp`.
 
 MCP clients such as Claude Code discover all of this from the first `401`: add the server URL and log in with
 your admin username and password in the browser window they open.
@@ -150,8 +184,32 @@ You can also create a long-lived token for a staff user (shown once; only its SH
 python manage.py create_mcp_token alice --name laptop --expires-in-days 30
 ```
 
-Tokens and OAuth clients are listed and revoked in the admin under **MCP Admin**. A token stops working as soon
-as the user is deactivated or loses staff status.
+It expires in 90 days unless `--expires-in-days` or `--no-expiry` is given, and it only works on the default
+endpoint (`admin/mcp`) unless you pass `--resource partner-admin/mcp` (the prefix given to `mcp_urls()`) or
+`--any-resource`. Tokens created before 0.1.2 are not bound to an endpoint and keep working on all of them.
+
+### Revoking access
+
+Tokens and OAuth clients are listed in the admin under **MCP Admin**:
+
+- Deleting an access token also deletes the refresh token issued with it, so the client cannot come back.
+- The *Revoke every MCP token...* actions on tokens and on OAuth clients remove all access tokens, refresh
+  tokens and pending codes of the selected tokens' users or of the selected clients.
+- A token stops working as soon as the user is deactivated or loses staff status.
+- Changing or disabling a user's password (admin, `changepassword`, password reset, the `change_password` tool)
+  revokes all of that user's tokens, like it ends their other sessions. A hash upgrade at login does not. Set
+  `REVOKE_TOKENS_ON_PASSWORD_CHANGE` to `False` to keep tokens.
+- The expiry of OAuth-issued tokens is read-only in the admin.
+
+Editing tokens and OAuth clients is as sensitive as editing users: grant the `django_mcp_admin` permissions
+only to administrators.
+
+Expired codes and tokens, and self-registered clients that never obtained a token, are removed by a management
+command. Run it periodically (cron, Celery beat):
+
+```bash
+python manage.py cleanup_mcp_tokens --unused-client-days 7
+```
 
 ## Client configuration
 
@@ -200,6 +258,12 @@ DJANGO_MCP_ADMIN = {
     "OAUTH_REFRESH_TOKEN_TTL": 30 * 24 * 3600,
     "OAUTH_CODE_TTL": 600,
     "OAUTH_DYNAMIC_REGISTRATION": True,
+    "OAUTH_GRANT_TTL": 90 * 24 * 3600,
+    "OAUTH_ALLOWED_REDIRECT_SCHEMES": [],
+    "BASE_URL": "https://example.com",
+    "EXCLUDE_MODELS": ["sessions", "auth.permission"],
+    "EXCLUDE_TOOLS": ["run_action"],
+    "REVOKE_TOKENS_ON_PASSWORD_CHANGE": True,
 }
 ```
 
@@ -215,6 +279,12 @@ DJANGO_MCP_ADMIN = {
 | `OAUTH_REFRESH_TOKEN_TTL` | `2592000` | Lifetime of OAuth refresh tokens, in seconds |
 | `OAUTH_CODE_TTL` | `600` | Lifetime of authorization codes, in seconds |
 | `OAUTH_DYNAMIC_REGISTRATION` | `True` | Allow dynamic client registration; when `False`, create OAuth clients in the admin |
+| `OAUTH_GRANT_TTL` | `7776000` | Absolute lifetime of one authorization, in seconds: refreshing never extends tokens past it |
+| `OAUTH_ALLOWED_REDIRECT_SCHEMES` | `[]` | Extra private-use redirect URI schemes accepted at dynamic registration, besides reverse-DNS ones |
+| `BASE_URL` | `None` | Public origin (and script prefix) of the site, e.g. `https://example.com`. When set, the OAuth issuer, resource and metadata URLs use it instead of the request `Host` header |
+| `EXCLUDE_MODELS` | `[]` | Models (`app_label.model`) or apps (`app_label`) never exposed through MCP |
+| `EXCLUDE_TOOLS` | `[]` | Tools never exposed, by name or by kind (`create`, `update`, `bulk_edit`) |
+| `REVOKE_TOKENS_ON_PASSWORD_CHANGE` | `True` | Revoke a user's tokens when their password is changed or disabled |
 
 ## Protocol support
 
@@ -228,17 +298,25 @@ DJANGO_MCP_ADMIN = {
 
 ## Security notes
 
-- Everything goes through the admin permission hooks: an MCP client can never do more than the user could in the
-  admin UI, including per-object permissions, custom `get_queryset` restrictions and per-request form field
-  querysets.
+- Everything goes through the admin permission hooks (`has_*_permission` including per-object checks,
+  `get_queryset`, `get_actions`, `lookup_allowed`, readonly fields and per-request form field querysets), with
+  the aim that an MCP client can do no more than the user could in the admin UI. Rules that only exist in
+  overridden admin views are not applied: see [Restricting what MCP exposes](#restricting-what-mcp-exposes).
 - `list_objects` only accepts filters the admin itself accepts (`lookup_allowed`) and ordering by sortable columns.
 - Run it over HTTPS. Treat tokens like passwords, give them an expiry, and prefer a dedicated staff user with only
   the permissions the agent needs.
 - Writes are recorded in the admin `LogEntry` history under the authenticated user.
-- Dynamic client registration is open, like in most MCP deployments; a registered client still needs a staff
-  user to log in and consent. Disable it with `OAUTH_DYNAMIC_REGISTRATION` if you prefer to register clients
-  in the admin, and rate-limit the OAuth endpoints at your proxy.
-- Unexpected exceptions are logged server-side and reported to the client without details.
+- Dynamic client registration is open by default, like in most MCP deployments, because that is what lets an
+  MCP client connect with no setup. The trade-off: anyone who can reach the endpoint can register a client
+  under any name and store rows in your database. A registered client still needs a staff user to log in and
+  approve it on a consent page that marks it as unverified and shows where the user will be sent. If you do not
+  need it, set `OAUTH_DYNAMIC_REGISTRATION` to `False` and register clients in the admin; otherwise rate-limit
+  the OAuth endpoints at your proxy and schedule `cleanup_mcp_tokens`.
+- Set `BASE_URL` when the site is reachable under several host names or `ALLOWED_HOSTS` is permissive, so the
+  OAuth metadata never reflects a client-supplied `Host` header.
+- Unexpected exceptions are logged server-side and reported to the client without details, and passwords, file
+  contents and tokens are kept out of Django error reports (`sensitive_variables`). Responses are sent with
+  `Cache-Control: no-store`.
 
 ## Development
 
