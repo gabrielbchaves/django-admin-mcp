@@ -17,6 +17,7 @@ from django.db.models.fields.files import FieldFile
 from django.utils.dateparse import parse_datetime
 from django.utils.duration import duration_string
 from django.utils.text import slugify
+from django.views.decorators.debug import sensitive_variables
 
 from .schema import editable_fields
 
@@ -59,6 +60,7 @@ def to_post_value(value: Any) -> str:
     return result
 
 
+@sensitive_variables()
 def _uploaded_file(name: str, value: Any) -> SimpleUploadedFile:
     if not isinstance(value, dict) or "filename" not in value or "content" not in value:
         msg = f"Field {name!r} expects an object with `filename` and base64 `content`."
@@ -91,6 +93,7 @@ def _multiwidget_parts(widget: forms.MultiWidget, value: Any) -> list[Any]:
     return list(widget.decompress(parsed) or [])
 
 
+@sensitive_variables()
 def encode_field(  # noqa: C901, PLR0912
     field: forms.Field, html_name: str, value: Any, post: QueryDict, files: MultiValueDict[str, Any]
 ) -> None:
@@ -150,6 +153,7 @@ def current_values(form: forms.BaseForm, exclude: set[str] | None = None) -> dic
     return values
 
 
+@sensitive_variables()
 def encode_form(
     form: forms.BaseForm, values: dict[str, Any], post: QueryDict, files: MultiValueDict[str, Any]
 ) -> None:

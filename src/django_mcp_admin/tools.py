@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from django.contrib.admin.exceptions import DisallowedModelAdminLookup
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION, LogEntry
 from django.contrib.admin.options import IncorrectLookupParameters
 from django.contrib.admin.utils import flatten_fieldsets, lookup_field
-from django.contrib.auth import update_session_auth_hash
+from django.contrib.admin.widgets import ForeignKeyRawIdWidget, ManyToManyRawIdWidget
+from django.contrib.auth import SESSION_KEY, update_session_auth_hash
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.messages.storage.base import Message
 from django.core.exceptions import (
@@ -29,13 +32,22 @@ from django.http.response import HttpResponseRedirectBase
 from django.utils.datastructures import MultiValueDict
 from django.utils.html import strip_tags
 from django.utils.safestring import SafeData
+from django.views.decorators.debug import sensitive_variables
 
 from . import outputs
 from .conf import get_setting
-from .formdata import FormDataError, current_values, encode_field, encode_form, management_form, prepopulate
+from .formdata import (
+    FormDataError,
+    current_values,
+    encode_field,
+    encode_form,
+    management_form,
+    prepopulate,
+    unwrap_widget,
+)
 from .responses import ResponseTooLargeError, describe_response
 from .schema import editable_fields, form_schema, pk_schema
-from .serialization import field_value, to_json
+from .serialization import field_value, is_password_field, password_summary, to_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -48,6 +60,7 @@ MAX_FILTER_CHOICES = 50
 HISTORY_LIMIT = 50
 AUTOCOMPLETE_PAGE_SIZE = 20
 RESERVED_PARAMS = {"p", "o", "q", "e", "_to_field", "_popup", "_changelist_filters", "all"}
+MCP_DENIED = "This operation is not available through MCP for this model."
 
 
 def action_parts(entry: Any) -> tuple[Callable[..., Any], Any]:
@@ -110,6 +123,7 @@ class Tool:
     read_only: bool
     destructive: bool = False
     bound: dict[str, Any] = field(default_factory=dict)
+    kind: str = ""
 
     def definition(self) -> dict[str, Any]:
         """Return the ``tools/list`` entry."""
@@ -131,6 +145,11 @@ class Tool:
 
 def _input(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
     return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+
+
+def _has_models(tool: Tool) -> bool:
+    model = tool.input_schema["properties"].get("model")
+    return model is None or bool(model["enum"])
 
 
 def _model_enum(labels: list[str]) -> dict[str, Any]:
@@ -157,8 +176,9 @@ DESCRIPTIONS = {
     "get_object_history": ("Get the admin change history (LogEntry) of an object."),
     "autocomplete": (
         "Search the objects a foreign key or many-to-many field of a form accepts. Uses the admin "
-        "autocomplete view for `autocomplete_fields` and the related ModelAdmin `get_search_results` "
-        "otherwise (also for `raw_id_fields`)."
+        "autocomplete view for `autocomplete_fields`. Other fields search with the related ModelAdmin "
+        "`get_search_results` when you can view the related model, and match the labels otherwise; "
+        "`raw_id_fields` require that permission."
     ),
     "delete_object": (
         "Delete an object, cascading like the admin delete view. Fails when related objects are protected"
@@ -201,7 +221,11 @@ class AdminTools:
         """Registered model admins the user can see, keyed by model label."""
         if self._model_admins is None:
             self._model_admins = {}
+            excluded = {str(label).lower() for label in get_setting("EXCLUDE_MODELS")}
             for model, model_admin in self.admin_site._registry.items():
+                if model._meta.label_lower in excluded or model._meta.app_label.lower() in excluded:
+                    continue
+
                 if not model_admin.has_module_permission(self.request):
                     continue
 
@@ -228,8 +252,30 @@ class AdminTools:
         request._files = files if files is not None else MultiValueDict()  # type: ignore[attr-defined]
         return request
 
-    def _labels(self, check: Callable[[ModelAdmin[Any]], bool]) -> list[str]:
-        return [label for label, model_admin in self.model_admins.items() if check(model_admin)]
+    def _mcp_allowed(self, model_admin: ModelAdmin[Any], tool: str, obj: models.Model | None = None) -> bool:
+        hook = getattr(model_admin, "mcp_has_permission", None)
+        return hook is None or bool(hook(self.request, tool, obj))
+
+    def _require_mcp(self, model_admin: ModelAdmin[Any], tool: str, obj: models.Model | None = None) -> None:
+        if not self._mcp_allowed(model_admin, tool, obj):
+            raise PermissionDenied(MCP_DENIED)
+
+    def _can_add(self, model_admin: ModelAdmin[Any]) -> bool:
+        if not model_admin.has_add_permission(self.request):
+            return False
+
+        auth_admin = sys.modules.get("django.contrib.auth.admin")
+        if auth_admin is not None and isinstance(model_admin, auth_admin.UserAdmin):
+            return bool(model_admin.has_change_permission(self.request))
+
+        return True
+
+    def _labels(self, tool: str, check: Callable[[ModelAdmin[Any]], bool]) -> list[str]:
+        return [
+            label
+            for label, model_admin in self.model_admins.items()
+            if check(model_admin) and self._mcp_allowed(model_admin, tool)
+        ]
 
     def tools(self, *, with_schemas: bool = True) -> dict[str, Tool]:
         """Return the tools available to the user, keyed by name."""
@@ -240,7 +286,10 @@ class AdminTools:
         for label, model_admin in self.model_admins.items():
             tools.extend(self._model_tools(label, model_admin, with_schemas=with_schemas))
 
-        result = {tool.name: tool for tool in tools}
+        excluded = {str(name) for name in get_setting("EXCLUDE_TOOLS")}
+        result = {
+            tool.name: tool for tool in tools if tool.name not in excluded and tool.kind not in excluded
+        }
         if with_schemas:
             self._tools = result
 
@@ -250,6 +299,7 @@ class AdminTools:
         """Return the MCP tool definitions available to the user."""
         return [tool.definition() for tool in self.tools().values()]
 
+    @sensitive_variables()
     def call(self, name: str, arguments: dict[str, Any]) -> Any:
         """Run a tool by name."""
         tool = self.tools(with_schemas=False).get(name)
@@ -272,29 +322,36 @@ class AdminTools:
             return tool.handler(**tool.bound, **arguments)
         except PermissionDenied as exc:
             raise ToolError(str(exc) or "Permission denied.") from exc
-        except FormDataError as exc:
+        except (FormDataError, ResponseTooLargeError, DisallowedModelAdminLookup) as exc:
             raise ToolError(str(exc)) from exc
-        except (
-            ObjectDoesNotExist,
-            SuspiciousOperation,
-            IncorrectLookupParameters,
-            BadRequest,
-            Http404,
-            ResponseTooLargeError,
-            ValueError,
-            TypeError,
-        ) as exc:
-            raise ToolError(str(exc) or exc.__class__.__name__) from exc
+        except (ObjectDoesNotExist, Http404) as exc:
+            msg = "Object not found."
+            raise ToolError(msg) from exc
+        except IncorrectLookupParameters as exc:
+            msg = "Invalid filter parameters."
+            raise ToolError(msg) from exc
+        except (SuspiciousOperation, BadRequest, ValueError, TypeError) as exc:
+            msg = "Invalid arguments."
+            raise ToolError(msg) from exc
 
     def _generic_tools(self) -> list[Tool | None]:
-        viewable = self._labels(lambda ma: ma.has_view_or_change_permission(self.request))
-        deletable = self._labels(lambda ma: ma.has_delete_permission(self.request))
-        with_actions = self._labels(lambda ma: bool(ma.get_actions(self.request)))
+        def can_view(model_admin: ModelAdmin[Any]) -> bool:
+            return bool(model_admin.has_view_or_change_permission(self.request))
+
+        describable = self._labels("describe_model", can_view)
+        listable = self._labels("list_objects", can_view)
+        gettable = self._labels("get_object", can_view)
+        with_history = self._labels("get_object_history", can_view)
+        deletable = self._labels("delete_object", lambda ma: ma.has_delete_permission(self.request))
+        with_actions = self._labels(
+            "run_action", lambda ma: can_view(ma) and bool(ma.get_actions(self.request))
+        )
         writable = self._labels(
-            lambda ma: ma.has_add_permission(self.request) or ma.has_change_permission(self.request)
+            "autocomplete", lambda ma: self._can_add(ma) or ma.has_change_permission(self.request)
         )
         passwords = self._labels(
-            lambda ma: hasattr(ma, "change_password_form") and ma.has_change_permission(self.request)
+            "change_password",
+            lambda ma: hasattr(ma, "change_password_form") and ma.has_change_permission(self.request),
         )
         model_arg = _model_enum
         tools: list[Tool | None] = [
@@ -308,13 +365,13 @@ class AdminTools:
                 read_only=True,
             )
         ]
-        if viewable:
+        if describable or listable or gettable or with_history:
             tools += [
                 Tool(
                     name="describe_model",
                     title="Describe an admin model",
                     description=DESCRIPTIONS["describe_model"],
-                    input_schema=_input({"model": model_arg(viewable)}, ["model"]),
+                    input_schema=_input({"model": model_arg(describable)}, ["model"]),
                     output_schema=outputs.DESCRIBE_MODEL,
                     handler=self.tool_describe_model,
                     read_only=True,
@@ -325,7 +382,7 @@ class AdminTools:
                     description=DESCRIPTIONS["list_objects"],
                     input_schema=_input(
                         {
-                            "model": model_arg(viewable),
+                            "model": model_arg(listable),
                             "search": {
                                 "type": "string",
                                 "description": "Search term for the admin `search_fields`.",
@@ -356,7 +413,7 @@ class AdminTools:
                     name="get_object",
                     title="Get an object",
                     description=DESCRIPTIONS["get_object"],
-                    input_schema=_input({"model": model_arg(viewable), "pk": PK_ARG}, ["model", "pk"]),
+                    input_schema=_input({"model": model_arg(gettable), "pk": PK_ARG}, ["model", "pk"]),
                     output_schema=outputs.GET_OBJECT,
                     handler=self.tool_get_object,
                     read_only=True,
@@ -365,7 +422,7 @@ class AdminTools:
                     name="get_object_history",
                     title="Get object history",
                     description=DESCRIPTIONS["get_object_history"],
-                    input_schema=_input({"model": model_arg(viewable), "pk": PK_ARG}, ["model", "pk"]),
+                    input_schema=_input({"model": model_arg(with_history), "pk": PK_ARG}, ["model", "pk"]),
                     output_schema=outputs.HISTORY,
                     handler=self.tool_get_object_history,
                     read_only=True,
@@ -466,13 +523,13 @@ class AdminTools:
                 )
             )
 
-        return tools
+        return [tool for tool in tools if tool is not None and _has_models(tool)]
 
     def _model_tools(self, label: str, model_admin: ModelAdmin[Any], *, with_schemas: bool) -> list[Tool]:
         tools = []
         name = str(model_admin.opts.verbose_name)
         empty: dict[str, Any] = {"type": "object", "properties": {}}
-        if model_admin.has_add_permission(self.request):
+        if self._can_add(model_admin) and self._mcp_allowed(model_admin, "create"):
             tools.append(
                 Tool(
                     name=f"create_{tool_label(label)}",
@@ -485,10 +542,11 @@ class AdminTools:
                     handler=self.tool_create,
                     read_only=False,
                     bound={"label": label},
+                    kind="create",
                 )
             )
 
-        if model_admin.has_change_permission(self.request):
+        if model_admin.has_change_permission(self.request) and self._mcp_allowed(model_admin, "update"):
             tools.append(
                 Tool(
                     name=f"update_{tool_label(label)}",
@@ -501,23 +559,30 @@ class AdminTools:
                     handler=self.tool_update,
                     read_only=False,
                     bound={"label": label},
+                    kind="update",
                 )
             )
-            if model_admin.list_editable:
-                tools.append(
-                    Tool(
-                        name=f"bulk_edit_{tool_label(label)}",
-                        title=f"Bulk edit {model_admin.opts.verbose_name_plural}",
-                        description=f"Edit the `list_editable` columns of several {name} objects at once, "
-                        "like "
-                        "saving the admin change list.",
-                        input_schema=self._bulk_schema(model_admin) if with_schemas else empty,
-                        output_schema=outputs.BULK_EDIT,
-                        handler=self.tool_bulk_edit,
-                        read_only=False,
-                        bound={"label": label},
-                    )
+
+        if (
+            model_admin.list_editable
+            and model_admin.has_change_permission(self.request)
+            and self._mcp_allowed(model_admin, "bulk_edit")
+        ):
+            tools.append(
+                Tool(
+                    name=f"bulk_edit_{tool_label(label)}",
+                    title=f"Bulk edit {model_admin.opts.verbose_name_plural}",
+                    description=f"Edit the `list_editable` columns of several {name} objects at once, "
+                    "like "
+                    "saving the admin change list.",
+                    input_schema=self._bulk_schema(model_admin) if with_schemas else empty,
+                    output_schema=outputs.BULK_EDIT,
+                    handler=self.tool_bulk_edit,
+                    read_only=False,
+                    bound={"label": label},
+                    kind="bulk_edit",
                 )
+            )
 
         return tools
 
@@ -642,7 +707,7 @@ class AdminTools:
         if inlines:
             properties["inlines"] = {"type": "object", "properties": inlines, "additionalProperties": False}
 
-        if model_admin.save_as and model_admin.has_add_permission(self.request):
+        if model_admin.save_as and self._can_add(model_admin):
             properties["save_as_new"] = {
                 "type": "boolean",
                 "default": False,
@@ -705,6 +770,9 @@ class AdminTools:
         if field_obj is not None and field_obj.many_to_many:
             return [to_json(pk) for pk in value.values_list("pk", flat=True)]
 
+        if field_obj is not None and is_password_field(field_obj):
+            return password_summary(value)
+
         if isinstance(value, SafeData):
             return strip_tags(str(value))
 
@@ -721,7 +789,11 @@ class AdminTools:
             except FieldDoesNotExist:
                 fields[name] = self._display_value(name, obj, admin_obj)
             else:
-                fields[name] = field_value(obj, model_field)
+                fields[name] = (
+                    password_summary(model_field.value_from_object(obj))
+                    if is_password_field(model_field)
+                    else field_value(obj, model_field)
+                )
 
         return fields
 
@@ -754,6 +826,7 @@ class AdminTools:
         """Describe the admin configuration of a model."""
         model_admin = self._get_model_admin(model)
         self._require_view(model_admin)
+        self._require_mcp(model_admin, "describe_model")
         changelist = self._changelist(model_admin, QueryDict(), int(get_setting("DEFAULT_PAGE_SIZE")))
         filters = []
         for spec in changelist.filter_specs:
@@ -797,7 +870,7 @@ class AdminTools:
                 if tool.bound.get("label") == label
             ],
         }
-        if model_admin.has_add_permission(self.request):
+        if self._can_add(model_admin):
             result["add_schema"] = self._create_schema(model_admin)
 
         if model_admin.has_change_permission(self.request):
@@ -817,6 +890,7 @@ class AdminTools:
         """List objects through the admin change list."""
         model_admin = self._get_model_admin(model)
         self._require_view(model_admin)
+        self._require_mcp(model_admin, "list_objects")
         max_page_size = int(get_setting("MAX_PAGE_SIZE"))
         size = max(1, min(int(page_size or get_setting("DEFAULT_PAGE_SIZE")), max_page_size))
         params = QueryDict(mutable=True)
@@ -872,6 +946,7 @@ class AdminTools:
         model_admin = self._get_model_admin(model)
         obj = self._get_object(model_admin, pk)
         self._require_view(model_admin, obj)
+        self._require_mcp(model_admin, "get_object", obj)
         names = flatten_fieldsets(model_admin.get_fieldsets(self.request, obj))
         inlines = {}
         for info in self._inlines(model_admin, self.request, obj):
@@ -919,6 +994,7 @@ class AdminTools:
         model_admin = self._get_model_admin(model)
         obj = self._get_object(model_admin, pk)
         self._require_view(model_admin, obj)
+        self._require_mcp(model_admin, "get_object_history", obj)
         entries = (
             LogEntry.objects.filter(
                 object_id=str(obj.pk),
@@ -941,6 +1017,7 @@ class AdminTools:
             ],
         }
 
+    @sensitive_variables()
     def _encode_inlines(  # noqa: C901, PLR0912
         self,
         model_admin: ModelAdmin[Any],
@@ -1042,6 +1119,7 @@ class AdminTools:
 
         return errors
 
+    @sensitive_variables()
     def _save(
         self,
         model_admin: ModelAdmin[Any],
@@ -1113,14 +1191,17 @@ class AdminTools:
             "messages": self.messages.as_json(),
         }
 
+    @sensitive_variables()
     def tool_create(self, label: str, data: dict[str, Any], inlines: dict[str, Any] | None = None) -> Any:
         """Create an object through the admin add form."""
         model_admin = self._get_model_admin(label)
-        if not model_admin.has_add_permission(self.request):
+        if not self._can_add(model_admin):
             raise PermissionDenied
 
+        self._require_mcp(model_admin, "create")
         return self._save(model_admin, None, data, inlines)
 
+    @sensitive_variables()
     def tool_update(
         self,
         label: str,
@@ -1133,7 +1214,7 @@ class AdminTools:
         model_admin = self._get_model_admin(label)
         obj = self._get_object(model_admin, pk)
         if save_as_new:
-            if not (model_admin.save_as and model_admin.has_add_permission(self.request)):
+            if not (model_admin.save_as and self._can_add(model_admin)):
                 raise PermissionDenied
 
             self._require_view(model_admin, obj)
@@ -1141,14 +1222,17 @@ class AdminTools:
             msg = "You do not have permission to change this object."
             raise ToolError(msg)
 
+        self._require_mcp(model_admin, "update", obj)
         return self._save(model_admin, obj, data or {}, inlines, save_as_new=save_as_new)
 
+    @sensitive_variables()
     def tool_bulk_edit(self, label: str, rows: list[dict[str, Any]]) -> Any:
         """Save ``list_editable`` columns like the admin change list."""
         model_admin = self._get_model_admin(label)
         if not model_admin.has_change_permission(self.request):
             raise PermissionDenied
 
+        self._require_mcp(model_admin, "bulk_edit")
         formset_class = model_admin.get_changelist_formset(self.request)
         prefix = formset_class.get_default_prefix()
         pk_name = model_admin.opts.pk.name
@@ -1213,6 +1297,7 @@ class AdminTools:
             msg = "You do not have permission to delete this object."
             raise ToolError(msg)
 
+        self._require_mcp(model_admin, "delete_object", obj)
         _deleted, model_count, perms_needed, protected = model_admin.get_deleted_objects([obj], self.request)
         if perms_needed:
             msg = "You do not have permission to delete related objects."
@@ -1233,6 +1318,7 @@ class AdminTools:
             "messages": self.messages.as_json(),
         }
 
+    @sensitive_variables()
     def tool_run_action(
         self,
         model: str,
@@ -1243,6 +1329,8 @@ class AdminTools:
     ) -> Any:
         """Run an admin action on the selected objects."""
         model_admin = self._get_model_admin(model)
+        self._require_view(model_admin)
+        self._require_mcp(model_admin, "run_action")
         actions = model_admin.get_actions(self.request)
         if action not in actions:
             msg = f"Unknown action {action!r}. Available actions: {', '.join(actions)}."
@@ -1286,11 +1374,10 @@ class AdminTools:
     def tool_autocomplete(self, model: str, field: str, term: str = "", page: int = 1) -> Any:
         """Search the values a relation field accepts."""
         model_admin = self._get_model_admin(model)
-        if not (
-            model_admin.has_add_permission(self.request) or model_admin.has_change_permission(self.request)
-        ):
+        if not (self._can_add(model_admin) or model_admin.has_change_permission(self.request)):
             raise PermissionDenied
 
+        self._require_mcp(model_admin, "autocomplete")
         if field in model_admin.get_autocomplete_fields(self.request):
             params = QueryDict(mutable=True)
             params.update(
@@ -1312,6 +1399,18 @@ class AdminTools:
                 "more": bool(payload["pagination"]["more"]),
             }
 
+        form_field, queryset = self._relation_field(model_admin, field)
+        choices = self._relation_choices(form_field, queryset, field, term)
+        page_obj = Paginator(choices, AUTOCOMPLETE_PAGE_SIZE).get_page(page)
+        to_field = form_field.to_field_name or "pk"
+        return {
+            "results": [
+                {"id": str(getattr(obj, to_field)), "text": str(obj)} for obj in page_obj.object_list
+            ],
+            "more": page_obj.has_next(),
+        }
+
+    def _relation_field(self, model_admin: ModelAdmin[Any], field: str) -> tuple[Any, Any]:
         change = model_admin.has_change_permission(self.request)
         form = self._form_class(model_admin, None, change=change)()
         form_field = form.fields.get(field)
@@ -1324,25 +1423,35 @@ class AdminTools:
             msg = f"{field!r} has no choices."
             raise ToolError(msg)
 
+        return form_field, queryset
+
+    def _relation_choices(self, form_field: Any, queryset: Any, field: str, term: str) -> Any:
         remote_admin = self.admin_site._registry.get(queryset.model)
-        if remote_admin is not None and term:
-            queryset, may_have_duplicates = remote_admin.get_search_results(self.request, queryset, term)
-            if may_have_duplicates:
-                queryset = queryset.distinct()
+        can_view_remote = remote_admin is not None and remote_admin.has_view_or_change_permission(
+            self.request
+        )
+        widget = unwrap_widget(form_field.widget)
+        if isinstance(widget, ForeignKeyRawIdWidget | ManyToManyRawIdWidget):
+            if remote_admin is None or not can_view_remote:
+                msg = f"You do not have permission to look up values for {field!r}."
+                raise ToolError(msg)
+
+            queryset = queryset.filter(pk__in=remote_admin.get_queryset(self.request).values("pk"))
 
         if not queryset.ordered:
             queryset = queryset.order_by("pk")
 
-        paginator = Paginator(queryset, AUTOCOMPLETE_PAGE_SIZE)
-        page_obj = paginator.get_page(page)
-        to_field = form_field.to_field_name or "pk"
-        return {
-            "results": [
-                {"id": str(getattr(obj, to_field)), "text": str(obj)} for obj in page_obj.object_list
-            ],
-            "more": page_obj.has_next(),
-        }
+        if not term:
+            return queryset
 
+        if remote_admin is None or not can_view_remote:
+            needle = term.casefold()
+            return [obj for obj in queryset if needle in str(obj).casefold()]
+
+        choices, may_have_duplicates = remote_admin.get_search_results(self.request, queryset, term)
+        return choices.distinct() if may_have_duplicates else choices
+
+    @sensitive_variables()
     def tool_change_password(
         self,
         model: str,
@@ -1362,6 +1471,7 @@ class AdminTools:
         if not model_admin.has_change_permission(self.request, user):
             raise PermissionDenied
 
+        self._require_mcp(model_admin, "change_password", user)
         post = QueryDict(mutable=True)
         post.update({"password1": password1, "password2": password2})
         probe = form_class(user)
@@ -1378,7 +1488,7 @@ class AdminTools:
 
         user = form.save()
         model_admin.log_change(request, user, model_admin.construct_change_message(request, form, None))
-        if hasattr(request, "session"):
+        if hasattr(request, "session") and SESSION_KEY in request.session:
             update_session_auth_hash(request, form.user)
 
         return {
