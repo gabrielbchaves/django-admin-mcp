@@ -6,7 +6,7 @@ from django.db.models import QuerySet
 from django.http import HttpRequest, HttpResponse
 from django.template.response import TemplateResponse
 
-from .models import Author, Book, Chapter, Gadget, Review, Tag
+from .models import AuditEvent, Author, Book, Chapter, Gadget, Note, Review, Tag
 
 EXPENSIVE_PRICE = 100
 
@@ -30,7 +30,7 @@ class ChapterInline(admin.TabularInline):  # type: ignore[type-arg]
 
 @admin.register(Book)
 class BookAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
-    list_display = ("title", "author", "status", "price", "is_expensive")
+    list_display = ("title", "author", "status", "price", "is_expensive", "chapter_count")
     list_editable = ("status", "price")
     list_filter = ("status", "author")
     search_fields = ("title", "author__name")
@@ -41,7 +41,7 @@ class BookAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
     prepopulated_fields = {"slug": ("title",)}  # noqa: RUF012
     save_as = True
     inlines = (ChapterInline,)
-    actions = ("mark_published", "export_report", "apply_discount")
+    actions = ("mark_published", "export_report", "apply_discount", "archive")
 
     @admin.display(boolean=True, description="Expensive")
     def is_expensive(self, obj: Book) -> bool:
@@ -51,6 +51,14 @@ class BookAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
     def mark_published(self, request: HttpRequest, queryset: QuerySet[Book]) -> None:
         updated = queryset.update(status=Book.Status.PUBLISHED)
         self.message_user(request, f"{updated} books published.", messages.SUCCESS)
+
+    @admin.display(description="Chapters")
+    def chapter_count(self, obj: Book) -> int:
+        return obj.chapters.count()
+
+    @admin.action(description="Archive selected %(verbose_name_plural)s", permissions=["change"])
+    def archive(self, request: HttpRequest, queryset: QuerySet[Book]) -> None:
+        self.message_user(request, f"{queryset.count()} books archived.")
 
     @admin.action(description="Export report")
     def export_report(self, request: HttpRequest, queryset: QuerySet[Book]) -> HttpResponse:
@@ -90,6 +98,35 @@ class ReviewAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
 @admin.register(Gadget)
 class GadgetAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
     list_display = ("name", "code", "quantity")
+
+
+@admin.register(Note)
+class NoteAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
+    list_display = ("__str__", "target", "priority", "is_urgent")
+    list_filter = ("priority", ("content_type", admin.RelatedOnlyFieldListFilter))
+    search_fields = ("text", "=object_id")
+
+    @admin.display(boolean=True, description="Urgent?", ordering="priority")
+    def is_urgent(self, obj: Note) -> bool:
+        return obj.priority == Note.Priority.HIGH
+
+
+@admin.register(AuditEvent)
+class AuditEventAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
+    list_display = ("kind", "actor", "happened_at")
+    list_filter = ("kind",)
+    date_hierarchy = "happened_at"
+    search_fields = ("actor__name",)
+    search_help_text = "Search by the actor name."
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        return False
+
+    def has_change_permission(self, request: HttpRequest, obj: AuditEvent | None = None) -> bool:
+        return False
+
+    def has_delete_permission(self, request: HttpRequest, obj: AuditEvent | None = None) -> bool:
+        return False
 
 
 restricted_site = admin.AdminSite(name="restricted")

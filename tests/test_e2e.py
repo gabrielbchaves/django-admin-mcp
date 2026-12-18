@@ -1,6 +1,7 @@
 import pytest
 from django.contrib.auth.models import User
 
+from django_mcp_admin.conf import DEFAULTS
 from django_mcp_admin.models import AccessToken
 
 from .e2e import E2EClient, bearer_scenario, session_scenario, tools_scenario
@@ -24,22 +25,26 @@ def test_bearer_token(live_server, admin_user: User) -> None:
     bearer_scenario(E2EClient(live_server.url), raw)
 
 
-def test_oauth_flow_and_every_tool(live_server, admin_user: User) -> None:
+@pytest.mark.parametrize("mode", ["generic", "per_model"])
+def test_oauth_flow_and_every_tool(live_server, admin_user: User, mode: str, monkeypatch) -> None:
+    monkeypatch.setitem(DEFAULTS, "TOOL_MODE", mode)
     client = E2EClient(live_server.url)
     tokens = client.oauth_tokens("e2e-admin", PASSWORD)
     called = tools_scenario(client, tokens["access_token"])
-    assert {
+    expected = {
         "list_models",
-        "describe_model",
-        "list_objects",
-        "get_object",
         "get_object_history",
         "autocomplete",
         "create_library_book",
         "update_library_book",
         "bulk_edit_library_book",
-        "run_action",
         "delete_object",
         "change_password",
         "create_library_gadget",
-    } <= set(called)
+    }
+    if mode == "generic":
+        expected |= {"describe_model", "list_objects", "get_object", "run_action"}
+    else:
+        expected |= {"list_library_book", "get_library_book", "run_library_book_action"}
+
+    assert expected <= set(called)
