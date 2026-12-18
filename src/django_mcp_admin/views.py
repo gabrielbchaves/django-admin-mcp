@@ -21,9 +21,11 @@ from . import __version__
 from . import protocol as p
 from .conf import get_setting
 from .oauth import oauth_enabled, resource_metadata_url
+from .serialization import dump_json
 from .tools import AdminTools, ToolError, UnknownToolError
 
 logger = logging.getLogger(__name__)
+COMPACT_JSON: dict[str, Any] = {"separators": (",", ":"), "ensure_ascii": False}
 
 JSON_TYPES = ("application/json", "application/*", "*/*")
 
@@ -87,7 +89,9 @@ class AdminMCPView(View):
             result = self._dispatch(request, message, version, stateless=stateless)
         except p.ProtocolError as exc:
             response = JsonResponse(
-                p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status
+                p.error_body(request_id, exc.code, exc.message, exc.data),
+                status=exc.status,
+                json_dumps_params=COMPACT_JSON,
             )
             for header, value in exc.headers.items():
                 response[header] = value
@@ -98,7 +102,7 @@ class AdminMCPView(View):
             result.setdefault("resultType", "complete")
             result.setdefault("_meta", {})[p.META_SERVER_INFO] = self._server_info()
 
-        response = JsonResponse(p.result_body(request_id, result))
+        response = JsonResponse(p.result_body(request_id, result), json_dumps_params=COMPACT_JSON)
         if not stateless:
             response["MCP-Protocol-Version"] = version
 
@@ -235,6 +239,27 @@ class AdminMCPView(View):
     def _capabilities(self) -> dict[str, Any]:
         return {"tools": {"listChanged": False}}
 
+    def _list_tools(self, request: HttpRequest, params: dict[str, Any]) -> dict[str, Any]:
+        tools = AdminTools(self.admin_site, request).list_tools()
+        page_size = get_setting("TOOLS_LIST_PAGE_SIZE")
+        cursor = params.get("cursor")
+        if not page_size:
+            if cursor is not None:
+                raise p.ProtocolError(p.INVALID_PARAMS, "Invalid cursor.")
+
+            return {"tools": tools}
+
+        start = 0 if cursor is None else p.decode_cursor(cursor)
+        if start is None or start >= max(len(tools), 1):
+            raise p.ProtocolError(p.INVALID_PARAMS, "Invalid cursor.")
+
+        end = start + int(page_size)
+        result: dict[str, Any] = {"tools": tools[start:end]}
+        if end < len(tools):
+            result["nextCursor"] = p.encode_cursor(end)
+
+        return result
+
     @sensitive_variables()
     def _dispatch(
         self, request: HttpRequest, message: dict[str, Any], version: str, *, stateless: bool
@@ -265,7 +290,7 @@ class AdminMCPView(View):
                 result["instructions"] = instructions
 
         elif method == "tools/list":
-            result = {"tools": AdminTools(self.admin_site, request).list_tools()}
+            result = self._list_tools(request, params)
             if stateless:
                 result.update({"ttlMs": 0, "cacheScope": "private"})
 
@@ -297,7 +322,7 @@ class AdminMCPView(View):
                 error["details"] = exc.details
 
             return {
-                "content": [{"type": "text", "text": json.dumps(error, ensure_ascii=False)}],
+                "content": [{"type": "text", "text": dump_json(error)}],
                 "structuredContent": error,
                 "isError": True,
             }
@@ -305,13 +330,13 @@ class AdminMCPView(View):
             logger.exception("MCP Admin tool %s failed", name)
             error = {"error": "Internal error while running the tool."}
             return {
-                "content": [{"type": "text", "text": json.dumps(error)}],
+                "content": [{"type": "text", "text": dump_json(error)}],
                 "structuredContent": error,
                 "isError": True,
             }
 
         return {
-            "content": [{"type": "text", "text": json.dumps(structured, ensure_ascii=False)}],
+            "content": [{"type": "text", "text": dump_json(structured)}],
             "structuredContent": structured,
             "isError": False,
         }

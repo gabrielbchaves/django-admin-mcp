@@ -1,3 +1,5 @@
+import base64
+import binascii
 from typing import Any
 
 STATELESS_VERSION = "2026-07-28"
@@ -58,3 +60,26 @@ def negotiate_session_version(requested: Any) -> str:
         return str(requested)
 
     return SESSION_VERSIONS[0]
+
+
+def encode_cursor(offset: int) -> str:
+    """Build the opaque pagination cursor of a list position."""
+    return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode().rstrip("=")
+
+
+def decode_cursor(cursor: Any) -> int | None:
+    """Return the list position of a pagination cursor, or ``None`` when it is not one of ours."""
+    if not isinstance(cursor, str):
+        return None
+
+    try:
+        prefix, _, offset = (
+            base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode().partition(":")
+        )
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+
+    if prefix != "o" or not offset.isascii() or not offset.isdigit():
+        return None
+
+    return int(offset)
