@@ -4,6 +4,9 @@
 {% block content %}
 <div id="content-main">
   <p>{% blocktranslate with name=client.client_name %}<strong>{{ name }}</strong> wants to access the admin as <strong>{{ user }}</strong>.{% endblocktranslate %}</p>
+  {% if client.dynamically_registered %}
+  <p class="errornote">{% blocktranslate %}Unverified client: it registered itself and chose its own name. Only continue if you started this connection yourself, from your MCP client, and recognise the redirect destination below.{% endblocktranslate %}</p>
+  {% endif %}
   <p>{% blocktranslate %}It will be able to do everything your account can do in the admin, through the MCP endpoint:{% endblocktranslate %} <code>{{ resource }}</code></p>
   <p>{% blocktranslate %}You will be redirected to:{% endblocktranslate %} <code>{{ redirect_host }}</code></p>
   <form method="post">

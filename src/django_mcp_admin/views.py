@@ -15,6 +15,7 @@ from django.middleware.csrf import CsrfViewMiddleware
 from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.debug import sensitive_variables
 
 from . import __version__
 from . import protocol as p
@@ -62,7 +63,13 @@ class AdminMCPView(View):
         return response
 
     def post(self, request: HttpRequest) -> HttpResponseBase:
-        """Handle one JSON-RPC message."""
+        """Handle one JSON-RPC message; responses are never cacheable."""
+        response = self._handle(request)
+        response["Cache-Control"] = "no-store"
+        return response
+
+    @sensitive_variables()
+    def _handle(self, request: HttpRequest) -> HttpResponseBase:
         request_id: Any = None
         try:
             self._check_origin(request)
@@ -106,6 +113,10 @@ class AdminMCPView(View):
         with contextlib.suppress(DisallowedHost):
             allowed.add(f"{request.scheme}://{request.get_host()}")
 
+        if get_setting("BASE_URL"):
+            base = urlsplit(str(get_setting("BASE_URL")))
+            allowed.add(f"{base.scheme}://{base.netloc}")
+
         parts = urlsplit(origin)
         if f"{parts.scheme}://{parts.netloc}" not in allowed:
             raise p.ProtocolError(p.FORBIDDEN, "Origin not allowed.", status=403)
@@ -119,10 +130,11 @@ class AdminMCPView(View):
         if accept and not any(media in accept for media in JSON_TYPES):
             raise p.ProtocolError(p.INVALID_REQUEST, "Client must accept application/json.", status=406)
 
+    @sensitive_variables()
     def _parse(self, request: HttpRequest) -> dict[str, Any]:
         try:
             message = json.loads(request.body)
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise p.ProtocolError(p.PARSE_ERROR, "Parse error.", status=400) from exc
 
         if isinstance(message, list):
@@ -139,6 +151,7 @@ class AdminMCPView(View):
 
         return message
 
+    @sensitive_variables()
     def _protocol_version(self, request: HttpRequest, message: dict[str, Any]) -> tuple[str, bool]:
         header = request.headers.get("MCP-Protocol-Version")
         meta = (message.get("params") or {}).get("_meta") or {}
@@ -175,11 +188,15 @@ class AdminMCPView(View):
 
         return header or p.DEFAULT_HEADERLESS_VERSION, False
 
+    def _resource(self, request: HttpRequest) -> str:
+        return self.mcp_path if self.mcp_path is not None else request.path_info.strip("/")
+
+    @sensitive_variables()
     def _authenticate(self, request: HttpRequest) -> None:
         authorization = request.headers.get("Authorization", "")
         scheme, _, credentials = authorization.partition(" ")
         if scheme.lower() == "bearer":
-            user = authenticate(request, mcp_token=credentials.strip())
+            user = authenticate(request, mcp_token=credentials.strip(), mcp_resource=self._resource(request))
             if user is None:
                 raise p.ProtocolError(
                     p.UNAUTHORIZED,
@@ -218,6 +235,7 @@ class AdminMCPView(View):
     def _capabilities(self) -> dict[str, Any]:
         return {"tools": {"listChanged": False}}
 
+    @sensitive_variables()
     def _dispatch(
         self, request: HttpRequest, message: dict[str, Any], version: str, *, stateless: bool
     ) -> dict[str, Any]:
@@ -258,6 +276,7 @@ class AdminMCPView(View):
 
         return result
 
+    @sensitive_variables()
     def _call_tool(self, request: HttpRequest, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
         arguments = params.get("arguments")
