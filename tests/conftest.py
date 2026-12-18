@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from django.contrib.auth.models import Permission, User
 from django.test import Client
+from jsonschema import Draft202012Validator
 from library.models import Author, Book, Review, Tag
 
 MCP_URL = "/admin/mcp"
@@ -44,6 +45,11 @@ def make_staff(username: str, *codenames: str) -> User:
     return user
 
 
+@pytest.fixture(autouse=True)
+def media_root(settings, tmp_path) -> None:
+    settings.MEDIA_ROOT = tmp_path / "media"
+
+
 @pytest.fixture
 def library_data(db: None) -> dict[str, Any]:
     ana = Author.objects.create(name="Ana Exemplo", email="ana@example.com")
@@ -75,11 +81,23 @@ def super_client(client: Client, superuser: User) -> Client:
     return client
 
 
+def tool_definitions(client: Client, **kwargs: Any) -> dict[str, Any]:
+    response = post_mcp(client, "tools/list", **kwargs)
+    assert response.status_code == 200, response.content
+    return {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+
+
 @pytest.fixture
 def call_tool() -> McpCall:
     def _call(client: Client, name: str, arguments: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        definitions = tool_definitions(client, **kwargs)
         response = post_mcp(client, "tools/call", {"name": name, "arguments": arguments or {}}, **kwargs)
         assert response.status_code == 200, response.content
-        return response.json()["result"]
+        result = response.json()["result"]
+        if not result["isError"] and name in definitions:
+            Draft202012Validator(definitions[name]["outputSchema"]).validate(result["structuredContent"])
+
+        assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+        return result
 
     return _call
