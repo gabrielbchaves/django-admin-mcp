@@ -69,10 +69,83 @@ urlpatterns = [
 `path("admin/mcp", include("django_mcp_admin.urls"))` still works if you only want the endpoint (session and
 bearer tokens, no OAuth discovery).
 
+The views authenticate every request themselves, so they work with Django's `LoginRequiredMiddleware`: MCP
+clients get the `401` they need for OAuth discovery instead of a redirect to the login page.
+
+### A secondary admin site for MCP only
+
+You may not want agents to see everything your staff sees in the admin. Register a smaller `AdminSite` with
+only the models and `ModelAdmin` options you want to expose, and mount the MCP endpoint on it instead of on the
+default site:
+
+```python
+# myproject/mcp_admin.py
+from django.contrib import admin
+
+from shop.models import Customer, Order
+
+
+class MCPAdminSite(admin.AdminSite):
+    site_header = "Agents"
+
+    def has_permission(self, request):
+        return super().has_permission(request) and request.user.groups.filter(name="agents").exists()
+
+
+mcp_site = MCPAdminSite(name="mcp_admin")
+
+
+@admin.register(Order, site=mcp_site)
+class OrderAgentAdmin(admin.ModelAdmin):
+    list_display = ["number", "customer", "status", "created_at"]
+    list_filter = ["status", "created_at"]
+    search_fields = ["number", "customer__name"]
+    readonly_fields = ["number", "total", "created_at"]
+    actions = None
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Customer, site=mcp_site)
+class CustomerAgentAdmin(admin.ModelAdmin):
+    list_display = ["name", "segment"]
+    search_fields = ["name"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+```
+
+```python
+# urls.py
+from django.contrib import admin
+from django.urls import path
+
+from django_mcp_admin.urls import mcp_urls
+from myproject.mcp_admin import mcp_site
+
+urlpatterns = [
+    *mcp_urls("agents/mcp", mcp_site),
+    path("agents/", mcp_site.urls),
+    path("admin/", admin.site.urls),
+]
+```
+
+- Agents connect to `/agents/mcp`. The default admin keeps working as usual and has no MCP endpoint.
+- Mount `mcp_site.urls` too: the OAuth authorize step sends the user to that site's login page.
+- `has_permission` decides who may use the site at all; the model permissions of each user still apply on
+  top of what the `ModelAdmin` allows.
+- Tokens from `create_mcp_token` need `--resource agents/mcp` to work on this endpoint.
+
 ## Tools
 
-The tool list is computed per user and per request: a tool only appears when the user can use it, model
-arguments are enums of the models the user may use it on, and the write tools are generated per model.
+The tool list is computed per user and per request, from the models the user can see in the admin index
+(`has_module_permission` and at least one model permission). A tool only appears when the user can use it:
+models without add or change permission get no write tools, and models the user cannot see get no tool at all
+and are absent from every `model` enum.
 
 ### Tool modes
 
@@ -99,8 +172,6 @@ arguments are enums of the models the user may use it on, and the write tools ar
   information, including `read_schema`, `columns`, `search`, `tools_unavailable`, ...).
 - `auto` (default): `per_model` while the `tools/list` payload stays under `MAX_TOOLS_LIST_BYTES`, `generic`
   otherwise.
-
-Shared reference schemas use `$defs`.
 
 ### Size of `tools/list`
 
@@ -167,23 +238,28 @@ choices are fixed. `describe_model` still returns the choices the admin shows ri
 Responses are serialized without insignificant whitespace. `TOOLS_LIST_PAGE_SIZE` paginates `tools/list` with
 `nextCursor`; it is off by default because some clients only read the first page.
 
+### Tool reference
+
 Relations are always returned as `{"pk", "str", "model"}` and generic foreign keys as
 `{"model", "pk", "str"}`.
 
-| Tool | Admin equivalent | Permission |
-|---|---|---|
-| `list_models` | Admin index | Any permission on the model (`has_module_permission`) |
-| `describe_model` | Change list and change form layout: add/change JSON Schemas (with inlines), readonly fields, columns, `list_editable`, search fields, filters with their choices, `date_hierarchy`, sortable columns, actions, `autocomplete_fields`, `raw_id_fields`, `prepopulated_fields`, `save_as` | view or change |
-| `list_objects` | Change list (`ChangeList`): `search`, `filters` (any query parameter the admin accepts, including date hierarchy ones such as `published_at__year`), `ordering` (sortable columns), `page`, `page_size` | view or change |
-| `get_object` | Change form fields (fieldsets, readonly fields), inline rows, `view_on_site` URL | view or change on the object |
-| `get_object_history` | History page | view or change on the object |
-| `create_<app>_<model>` | Add form with inlines: `get_form`, `get_formsets_with_inlines`, validation, `save_model`, `save_related`, `log_addition`; prepopulated fields are filled like the admin JavaScript does | add (inline rows: inline permissions); `UserAdmin` also requires change, like its add view |
-| `update_<app>_<model>` | Change form with inlines, partial update; rows with `pk` change or delete (`DELETE: true`), rows without `pk` are added; `save_as_new` mirrors the *Save as new* button | change on the object (or add, for `save_as_new`) |
-| `bulk_edit_<app>_<model>` | Saving `list_editable` columns on the change list | change |
-| `delete_object` | Delete view: cascades, and refuses protected objects or related objects you cannot delete | delete on the object |
-| `run_action` | Admin actions from `get_actions`. Intermediate pages (such as the `delete_selected` confirmation) come back as `status: page` with the page text and its form fields; call again with `confirm: true` and `form_data`. File responses come back base64-encoded | view or change (the change list), then per action |
-| `autocomplete` | `autocomplete_fields` lookups through the admin autocomplete view. `raw_id_fields` list the related admin's `get_queryset`. Select fields list the form field queryset, like the rendered `<select>` | add or change; `raw_id_fields` and searching with the related admin's `search_fields` also need view or change on the related model (otherwise the term only matches the labels) |
-| `change_password` | `UserAdmin` password change form (set or disable the password) | change on the user |
+| Tool | Mode | Admin equivalent | Permission |
+|---|---|---|---|
+| `list_models` | both | Admin index | Any permission on the model (`has_module_permission`) |
+| `list_<app>_<model>` | `per_model` | Change list (`ChangeList`) with named `search`, `filters`, `ordering`, `page` and `page_size` arguments for that model | view or change |
+| `get_<app>_<model>` | `per_model` | Change form fields (fieldsets, readonly fields), inline rows, `view_on_site` URL | view or change on the object |
+| `run_<app>_<model>_action` | `per_model` | The model's admin actions, same flow as `run_action` | view or change (the change list), then per action |
+| `describe_model` | `generic`; `per_model` with `OUTPUT_SCHEMA="none"` | Change list and change form layout: add/change JSON Schemas (with inlines), readonly fields, columns, `list_editable`, search fields, filters with their choices, `date_hierarchy`, sortable columns, actions, `autocomplete_fields`, `raw_id_fields`, `prepopulated_fields`, `save_as` | view or change |
+| `list_objects` | `generic` | Change list (`ChangeList`): `search`, `filters` (any query parameter the admin accepts, including date hierarchy ones such as `published_at__year`), `ordering` (sortable columns), `page`, `page_size` | view or change |
+| `get_object` | `generic` | Change form fields (fieldsets, readonly fields), inline rows, `view_on_site` URL | view or change on the object |
+| `get_object_history` | both | History page | view or change on the object |
+| `create_<app>_<model>` | both | Add form with inlines: `get_form`, `get_formsets_with_inlines`, validation, `save_model`, `save_related`, `log_addition`; prepopulated fields are filled like the admin JavaScript does | add (inline rows: inline permissions); `UserAdmin` also requires change, like its add view |
+| `update_<app>_<model>` | both | Change form with inlines, partial update; rows with `pk` change or delete (`DELETE: true`), rows without `pk` are added; `save_as_new` mirrors the *Save as new* button | change on the object (or add, for `save_as_new`) |
+| `bulk_edit_<app>_<model>` | both | Saving `list_editable` columns on the change list | change |
+| `delete_object` | both | Delete view: cascades, and refuses protected objects or related objects you cannot delete | delete on the object |
+| `run_action` | `generic` | Admin actions from `get_actions`. Intermediate pages (such as the `delete_selected` confirmation) come back as `status: page` with the page text and its form fields; call again with `confirm: true` and `form_data`. File responses come back base64-encoded | view or change (the change list), then per action |
+| `autocomplete` | both | `autocomplete_fields` lookups through the admin autocomplete view. `raw_id_fields` list the related admin's `get_queryset`. Select fields list the form field queryset, like the rendered `<select>` | add or change; `raw_id_fields` and searching with the related admin's `search_fields` also need view or change on the related model (otherwise the term only matches the labels) |
+| `change_password` | both | `UserAdmin` password change form (set or disable the password) | change on the user |
 
 Input schemas are generated from the actual form fields: JSON types and formats (email, uri, uuid, date,
 date-time, time, duration, ipv4/ipv6), decimals with `max_digits`/`decimal_places`, integer bounds from
@@ -370,7 +446,7 @@ DJANGO_MCP_ADMIN = {
 | `ALLOWED_ORIGINS` | `[]` | Extra origins allowed in the `Origin` header. Same-origin is always allowed; requests without `Origin` (non-browser clients) are allowed |
 | `SERVER_NAME` | `"django-mcp-admin"` | Name reported in `serverInfo` |
 | `INSTRUCTIONS` | `None` | Instructions returned to clients on `initialize` / `server/discover` |
-| `DEFAULT_PAGE_SIZE` | `20` | Page size of `list_objects` when none is given |
+| `DEFAULT_PAGE_SIZE` | `20` | Page size of the list tools when none is given |
 | `MAX_PAGE_SIZE` | `100` | Upper bound for `page_size` |
 | `MAX_RESPONSE_BYTES` | `10 MiB` | Largest action response (file or page) returned to clients |
 | `OAUTH_ACCESS_TOKEN_TTL` | `3600` | Lifetime of OAuth access tokens, in seconds |
@@ -404,7 +480,7 @@ DJANGO_MCP_ADMIN = {
   `get_queryset`, `get_actions`, `lookup_allowed`, readonly fields and per-request form field querysets), with
   the aim that an MCP client can do no more than the user could in the admin UI. Rules that only exist in
   overridden admin views are not applied: see [Restricting what MCP exposes](#restricting-what-mcp-exposes).
-- `list_objects` only accepts filters the admin itself accepts (`lookup_allowed`) and ordering by sortable columns.
+- The list tools only accept filters the admin itself accepts (`lookup_allowed`) and ordering by sortable columns.
 - Run it over HTTPS. Treat tokens like passwords, give them an expiry, and prefer a dedicated staff user with only
   the permissions the agent needs.
 - Writes are recorded in the admin `LogEntry` history under the authenticated user.
