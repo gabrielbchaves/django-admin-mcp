@@ -39,9 +39,10 @@ def test_list_input_schema_carries_admin_config(super_client: Client, notes: dic
     assert status["title"] == "status"
     assert {"const": "draft", "title": "Draft"} in status["oneOf"]
     assert props["filters"]["properties"]["published_at__year"]["type"] == "integer"
-    ordering = props["ordering"]["items"]["oneOf"]
-    assert {"const": "-price", "title": "price (descending)"} in ordering
-    assert "is_expensive" not in {option["const"] for option in ordering}
+    ordering = props["ordering"]["items"]["enum"]
+    assert {"price", "-price"} <= set(ordering)
+    assert "is_expensive" not in ordering
+    assert "prefix `-` for descending" in props["ordering"]["description"]
     assert "books" in tool["description"]
     assert "Default ordering: title." in tool["description"]
 
