@@ -125,8 +125,27 @@ mean reaches the model through the descriptions instead.
 
 | | 0.2.0 | `full` | `compact` | `none` |
 |---|---|---|---|---|
-| `per_model` | 185 KB / 39.6k | 165 KB / 37.8k | 135 KB / 32.1k | 74 KB / 17.7k |
-| `generic` | 100 KB / 21.4k | 92 KB / 21.0k | 86 KB / 20.2k | 38 KB / 9.0k |
+| `per_model` | 185 KB / 39.6k | 167 KB / 38.1k | 136 KB / 32.3k | 75 KB / 18.0k |
+| `generic` | 100 KB / 21.4k | 92 KB / 21.0k | 87 KB / 20.2k | 38 KB / 9.0k |
+
+### Filters in the schemas
+
+Tool definitions never contain values read from your data, so they do not go stale and do not leak rows:
+
+- filters with fixed choices (field `choices`, boolean and empty-value filters, `SimpleListFilter.lookups()`)
+  are published with their labelled choices;
+- relation filters (`RelatedFieldListFilter`, `RelatedOnlyFieldListFilter`) take a primary key, name the
+  related model in `x-related-model` and say which tool finds values. Content type filters list the ids of
+  the models the user can access;
+- `AllValuesFieldListFilter` takes any value of the field type;
+- date filters take ISO values (`format` `date` or `date-time`): `__gte` is an inclusive lower bound, `__lt`
+  an exclusive upper bound;
+- `__isnull` parameters take `"True"` or `"False"`.
+
+A filter is published even when the admin sidebar would hide it for having a single value. If the
+`lookups()` of a `SimpleListFilter` come from the database, set `mcp_static_choices = False` on the class to
+publish a free value instead; `mcp_static_choices = True` does the opposite for a custom filter class whose
+choices are fixed. `describe_model` still returns the choices the admin shows right now, with a `static` flag.
 
 Responses are serialized without insignificant whitespace. `TOOLS_LIST_PAGE_SIZE` paginates `tools/list` with
 `nextCursor`; it is off by default because some clients only read the first page.

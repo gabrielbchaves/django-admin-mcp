@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Smaller `tools/list`: on the demo app, 185 KB to 135 KB in `per_model` mode by default and to 74 KB without
+Smaller `tools/list`: on the demo app, 185 KB to 136 KB in `per_model` mode by default and to 75 KB without
 output schemas, with the model and admin documentation kept.
 
 ### Added
@@ -20,8 +20,19 @@ output schemas, with the model and admin documentation kept.
 - `TOOLS_LIST_PAGE_SIZE` setting: paginates `tools/list` with `nextCursor`. Off by default, because some
   clients only read the first page.
 
+- `mcp_static_choices` attribute on list filter classes, to say whether their choices are fixed.
+- `static` flag on each filter returned by `describe_model`.
+
 ### Changed
 
+- Tool definitions no longer contain values read from the data. Relation filters
+  (`RelatedFieldListFilter`, `RelatedOnlyFieldListFilter`) take a primary key and name the related model
+  instead of listing the current objects; `AllValuesFieldListFilter` takes any value of the field type;
+  content type filters list the models the user can access instead of the content types in use. Filters are
+  published even when the admin hides them for having a single value.
+- Date filters (`__gte`, `__lt`) take ISO `date` / `date-time` values instead of constants computed when the
+  tools were listed ("Today", "Past 7 days", ...), which were wrong the next day. `__isnull` parameters are
+  an enum of `"True"` and `"False"`.
 - JSON-RPC responses and the text content of tool results are serialized without insignificant whitespace and
   without ASCII escapes (UTF-8).
 - The default output schemas no longer describe each envelope property; set `OUTPUT_SCHEMA` to `full` for the
