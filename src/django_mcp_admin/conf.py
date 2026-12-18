@@ -18,6 +18,8 @@ DEFAULTS: dict[str, Any] = {
     "BASE_URL": None,
     "EXCLUDE_MODELS": [],
     "EXCLUDE_TOOLS": [],
+    "TOOL_MODE": "auto",
+    "MAX_TOOLS_LIST_BYTES": 300_000,
     "REVOKE_TOKENS_ON_PASSWORD_CHANGE": True,
 }
 

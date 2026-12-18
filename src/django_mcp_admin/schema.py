@@ -152,7 +152,11 @@ def _base_schema(field: forms.Field) -> dict[str, Any]:  # noqa: C901, PLR0911, 
         case forms.MultipleChoiceField():
             return {"type": "array", "items": {"oneOf": _choices(field.choices)}, "uniqueItems": True}
         case forms.ChoiceField():
-            return {"oneOf": _choices(field.choices)}
+            choices = _choices(field.choices)
+            if field.required:
+                choices = [choice for choice in choices if choice["const"] not in ("", None)]
+
+            return {"oneOf": choices}
         case forms.NullBooleanField():
             return {"type": ["boolean", "null"]}
         case forms.BooleanField():

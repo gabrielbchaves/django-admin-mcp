@@ -9,6 +9,7 @@ from typing import Any
 from django.contrib.auth import get_user_model
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.contrib.auth.hashers import UNUSABLE_PASSWORD_PREFIX, identify_hasher
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import models
 from django.db.models.fields.files import FieldFile
 from django.utils.functional import Promise
@@ -32,7 +33,7 @@ def to_json(value: Any) -> Any:  # noqa: C901
         case FieldFile():
             result = value.name or None
         case models.Model():
-            result = {"pk": to_json(value.pk), "str": str(value)}
+            result = ref(value)
         case dict():
             result = {str(k): to_json(v) for k, v in value.items()}
         case models.QuerySet():
@@ -45,6 +46,26 @@ def to_json(value: Any) -> Any:  # noqa: C901
             result = strip_tags(str(value))
 
     return result
+
+
+def ref(obj: models.Model) -> dict[str, Any]:
+    """Return a reference to an object as ``{pk, str, model}``."""
+    return {"pk": to_json(obj.pk), "str": str(obj), "model": obj._meta.label_lower}
+
+
+def generic_ref(obj: models.Model, gfk: Any) -> dict[str, Any] | None:
+    """Return a reference to the object behind a generic foreign key as ``{model, pk, str}``."""
+    content_type = getattr(obj, gfk.ct_field, None)
+    object_id = getattr(obj, gfk.fk_field, None)
+    if content_type is None or object_id in (None, ""):
+        return None
+
+    target = getattr(obj, gfk.name, None)
+    return {
+        "model": f"{content_type.app_label}.{content_type.model}",
+        "pk": to_json(target.pk if target is not None else object_id),
+        "str": str(target) if target is not None else None,
+    }
 
 
 def is_password_field(field: Any) -> bool:
@@ -73,10 +94,18 @@ def password_summary(value: Any) -> dict[str, str]:
 def field_value(obj: models.Model, field: models.Field[Any, Any]) -> Any:
     """Return the JSON value of a concrete or many-to-many field."""
     if field.many_to_many:
-        return [to_json(pk) for pk in getattr(obj, field.name).values_list("pk", flat=True)]
+        return [ref(item) for item in getattr(obj, field.name).all()]
 
     if field.is_relation:
-        return to_json(getattr(obj, field.attname))
+        if getattr(obj, field.attname) is None:
+            return None
+
+        try:
+            related = getattr(obj, field.name)
+        except ObjectDoesNotExist:
+            return None
+
+        return ref(related)
 
     return to_json(field.value_from_object(obj))
 
