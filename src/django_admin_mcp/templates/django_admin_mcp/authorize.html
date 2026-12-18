@@ -1,0 +1,17 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block content %}
+<div id="content-main">
+  <p>{% blocktranslate with name=client.client_name %}<strong>{{ name }}</strong> wants to access the admin as <strong>{{ user }}</strong>.{% endblocktranslate %}</p>
+  <p>{% blocktranslate %}It will be able to do everything your account can do in the admin, through the MCP endpoint:{% endblocktranslate %} <code>{{ resource }}</code></p>
+  <p>{% blocktranslate %}You will be redirected to:{% endblocktranslate %} <code>{{ redirect_host }}</code></p>
+  <form method="post">
+    {% csrf_token %}
+    <div class="submit-row">
+      <input type="submit" name="allow" value="{% translate 'Allow' %}" class="default">
+      <input type="submit" name="deny" value="{% translate 'Deny' %}">
+    </div>
+  </form>
+</div>
+{% endblock %}

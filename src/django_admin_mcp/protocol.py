@@ -22,8 +22,16 @@ UNSUPPORTED_PROTOCOL_VERSION = -32022
 class ProtocolError(Exception):
     """A JSON-RPC error answered with an HTTP status code."""
 
-    def __init__(self, code: int, message: str, status: int = 200, data: Any = None) -> None:
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        status: int = 200,
+        data: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
+        self.headers = headers or {}
         self.code = code
         self.message = message
         self.status = status

@@ -17,7 +17,8 @@ from django.views.decorators.csrf import csrf_exempt
 from . import __version__
 from . import protocol as p
 from .conf import get_setting
-from .tools import SPECS_BY_NAME, AdminTools, ToolError
+from .oauth import oauth_enabled, resource_metadata_url
+from .tools import AdminTools, ToolError, UnknownToolError
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class AdminMCPView(View):
     """
 
     admin_site: AdminSite = admin.site
+    mcp_path: str | None = None
     http_method_names = ("post", "get", "delete", "options")
 
     def get(self, request: HttpRequest) -> HttpResponse:
@@ -70,7 +72,13 @@ class AdminMCPView(View):
 
             result = self._dispatch(request, message, version, stateless=stateless)
         except p.ProtocolError as exc:
-            return JsonResponse(p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status)
+            response = JsonResponse(
+                p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status
+            )
+            for header, value in exc.headers.items():
+                response[header] = value
+
+            return response
 
         if stateless:
             result.setdefault("resultType", "complete")
@@ -166,12 +174,19 @@ class AdminMCPView(View):
         if scheme.lower() == "bearer":
             user = authenticate(request, mcp_token=credentials.strip())
             if user is None:
-                raise p.ProtocolError(p.UNAUTHORIZED, "Invalid access token.", status=401)
+                raise p.ProtocolError(
+                    p.UNAUTHORIZED,
+                    "Invalid access token.",
+                    status=401,
+                    headers=self._challenge(request, 'error="invalid_token"'),
+                )
 
             request.user = user
         else:
             if not request.user.is_authenticated:
-                raise p.ProtocolError(p.UNAUTHORIZED, "Authentication required.", status=401)
+                raise p.ProtocolError(
+                    p.UNAUTHORIZED, "Authentication required.", status=401, headers=self._challenge(request)
+                )
 
             csrf_failure = CsrfViewMiddleware(_csrf_get_response).process_view(request, None, (), {})  # type: ignore[arg-type]
             if csrf_failure is not None:
@@ -179,6 +194,16 @@ class AdminMCPView(View):
 
         if not self.admin_site.has_permission(request):
             raise p.ProtocolError(p.FORBIDDEN, "Admin access required.", status=403)
+
+    def _challenge(self, request: HttpRequest, extra: str = "") -> dict[str, str]:
+        if self.mcp_path is None or not oauth_enabled():
+            return {}
+
+        parts = [f'resource_metadata="{resource_metadata_url(request, self.mcp_path)}"']
+        if extra:
+            parts.append(extra)
+
+        return {"WWW-Authenticate": "Bearer " + ", ".join(parts)}
 
     def _server_info(self) -> dict[str, str]:
         return {"name": str(get_setting("SERVER_NAME")), "version": __version__}
@@ -236,11 +261,10 @@ class AdminMCPView(View):
             raise p.ProtocolError(p.INVALID_PARAMS, "Invalid tool call parameters.")
 
         tools = AdminTools(self.admin_site, request)
-        if name not in SPECS_BY_NAME or name not in {tool["name"] for tool in tools.list_tools()}:
-            raise p.ProtocolError(p.INVALID_PARAMS, f"Unknown tool: {name}.")
-
         try:
             structured = tools.call(name, arguments)
+        except UnknownToolError as exc:
+            raise p.ProtocolError(p.INVALID_PARAMS, f"Unknown tool: {name}.") from exc
         except ToolError as exc:
             error: dict[str, Any] = {"error": exc.message}
             if exc.details is not None:
