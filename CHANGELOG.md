@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-18
+
 ### Added
 
 - Support Python 3.12 to 3.15 and Django 5.2 to 6.1.
@@ -26,4 +28,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registration, authorization code with PKCE through the admin login, rotating refresh tokens and revocation.
 - Add `mcp_urls()` to mount the endpoint, OAuth endpoints and `.well-known` documents.
 
-[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/commits/main
+[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/gabrielbchaves/django-mcp-admin/releases/tag/v0.1.0
