@@ -62,6 +62,7 @@ from .formdata import (
     prepopulate,
     unwrap_widget,
 )
+from .publication import publish_schema
 from .readschema import (
     compact_refs,
     generic_fks,
@@ -435,7 +436,13 @@ class AdminTools:
 
     def _definitions(self, tools: dict[str, Tool]) -> list[dict[str, Any]]:
         with_output = self.output_mode != outputs.NONE
-        return [tool.definition(output_schema=with_output) for tool in tools.values()]
+        definitions = [tool.definition(output_schema=with_output) for tool in tools.values()]
+        for definition in definitions:
+            for key in ("inputSchema", "outputSchema"):
+                if key in definition:
+                    definition[key] = publish_schema(definition[key])
+
+        return definitions
 
     @property
     def per_model(self) -> bool:
@@ -495,7 +502,7 @@ class AdminTools:
         schema = copy.deepcopy(base)
         schema["allOf"] = [
             {
-                "if": {"properties": {"model": {"const": label}}, "required": ["model"]},
+                "if": {"type": "object", "properties": {"model": {"const": label}}, "required": ["model"]},
                 "then": then(self.model_admins[label]),
             }
             for label in labels
@@ -577,9 +584,12 @@ class AdminTools:
                         outputs.LIST_OBJECTS,
                         listable,
                         lambda ma: {
+                            "type": "object",
                             "properties": {
                                 "results": {
+                                    "type": "array",
                                     "items": {
+                                        "type": "object",
                                         "properties": {
                                             "fields": {
                                                 "type": "object",
@@ -587,10 +597,10 @@ class AdminTools:
                                                     c["name"]: c["schema"] for c in self._columns(ma)
                                                 },
                                             }
-                                        }
-                                    }
+                                        },
+                                    },
                                 }
-                            }
+                            },
                         },
                     )
                     if with_schemas
@@ -606,7 +616,7 @@ class AdminTools:
                     output_schema=self._per_model_output(
                         outputs.GET_OBJECT,
                         gettable,
-                        lambda ma: {"properties": {"fields": self._model_read_schema(ma)}},
+                        lambda ma: {"type": "object", "properties": {"fields": self._model_read_schema(ma)}},
                     )
                     if with_schemas
                     else outputs.GET_OBJECT,
@@ -2247,13 +2257,14 @@ class AdminTools:
         return compact_refs(schema, terse=self.output_mode != outputs.FULL)
 
     def _action_input(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
+        actions = self._actions(model_admin)
         return _input(
             {
                 "action": {
                     "description": "Admin action to run.",
+                    "enum": [action["name"] for action in actions],
                     "oneOf": [
-                        {"const": action["name"], "title": action["description"]}
-                        for action in self._actions(model_admin)
+                        {"const": action["name"], "title": action["description"]} for action in actions
                     ],
                 },
                 "pks": {
