@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.3] - 2026-12-18
+## [0.2.0] - 2026-12-18
 
 Schema completeness: everything documented in the models, the `ModelAdmin` and the actions reaches the agent,
 preferably through the tool schemas. Read the *Changed* section: relation values have a new shape.
@@ -117,8 +117,8 @@ Security release following an audit. Run `python manage.py migrate` after upgrad
   registration, authorization code with PKCE through the admin login, rotating refresh tokens and revocation.
 - Add `mcp_urls()` to mount the endpoint, OAuth endpoints and `.well-known` documents.
 
-[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.3...HEAD
-[0.1.3]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.2...v0.1.3
+[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/gabrielbchaves/django-mcp-admin/releases/tag/v0.1.0
