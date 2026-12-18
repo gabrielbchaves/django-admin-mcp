@@ -34,6 +34,9 @@ Read the *Changed* section: output schemas are no longer published by default.
 - Published schemas have no `x-*` keywords (`x-related-model`, `x-unique`, `x-primary-key`, `x-max-digits`,
   `x-decimal-places`, `x-readonly-reason`, `x-generic-relation`), which strict validators refuse. The
   information is in the `description` of the field. The schemas returned as data by `describe_model` keep them.
+- `create_*` input schemas no longer list `null` for optional fields: they have their plain type and are left
+  out when empty (a `null` sent anyway is still accepted). `update_*` and `bulk_edit_*` keep `null`, which
+  clears an optional field, and say so in their descriptions.
 - Choices state their `type` (`string` or `integer`) next to the `oneOf` of labelled constants, so form
   renderers show a select. An optional text choice with a blank option no longer also accepts `null` in its
   schema. The `action` of `run_*_action` also carries an `enum`.
@@ -41,7 +44,8 @@ Read the *Changed* section: output schemas are no longer published by default.
   (`RelatedFieldListFilter`, `RelatedOnlyFieldListFilter`) take a primary key and name the related model
   instead of listing the current objects; `AllValuesFieldListFilter` takes any value of the field type;
   content type filters list the models the user can access instead of the content types in use. Filters are
-  published even when the admin hides them for having a single value.
+  published even when the admin hides them for having a single value. Every named filter has a single
+  type.
 - Date filters (`__gte`, `__lt`) take ISO `date` / `date-time` values instead of constants computed when the
   tools were listed ("Today", "Past 7 days", ...), which were wrong the next day. `__isnull` parameters are
   an enum of `"True"` and `"False"`.

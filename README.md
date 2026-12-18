@@ -132,6 +132,9 @@ Published schemas are plain JSON Schema 2020-12 that strict validators compile w
 against Ajv with its default strict mode, which the TypeScript MCP SDK and the MCP Inspector use):
 
 - no `type` lists: a nullable or multi-type value is an `anyOf` of single types;
+- `null` only where it means something: in `create_*` an optional field has its plain type and is simply
+  left out (sending `null` still works); in `update_*` and `bulk_edit_*`, where leaving a field out keeps its
+  value, optional fields also accept `null`, which clears them. Inline rows follow the tool they are in;
 - no custom keywords: the related model, uniqueness, primary key, decimal precision, readonly reason and
   generic relation of a field are in its `description` (plus `readOnly` where it applies);
 - choices state their `type` and keep their labels as `oneOf` of `const` / `title`, which form renderers show
@@ -150,6 +153,8 @@ Tool definitions never contain values read from your data, so they do not go sta
   related model and say which tool finds values. Content type filters list the ids of
   the models the user can access;
 - `AllValuesFieldListFilter` takes any value of the field type;
+- every named filter has a single type (the related primary key type, the field type, or `string`), so form
+  renderers show it;
 - date filters take ISO values (`format` `date` or `date-time`): `__gte` is an inclusive lower bound, `__lt`
   an exclusive upper bound;
 - `__isnull` parameters take `"True"` or `"False"`.
