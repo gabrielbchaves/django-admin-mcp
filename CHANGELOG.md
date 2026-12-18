@@ -7,16 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Smaller `tools/list`: on the demo app, 185 KB to 136 KB in `per_model` mode by default and to 75 KB without
-output schemas, with the model and admin documentation kept.
+Smaller and stricter `tools/list`: on the demo app, 185 KB to 78 KB in `per_model` mode, with the model and
+admin documentation kept and schemas that strict validators (Ajv, MCP Inspector) compile without warnings.
+Read the *Changed* section: output schemas are no longer published by default.
 
 ### Added
 
-- `OUTPUT_SCHEMA` setting (`compact`, `full`, `none`, default `compact`). `compact` keeps the structure of the
-  output schemas and everything documented in the models and the admin, and describes the envelope the
-  library adds once per schema instead of once per property. `none` publishes no `outputSchema`: the `list_*`
-  and `get_*` descriptions summarise the returned fields instead and `describe_model` stays available in
-  `per_model` mode.
+- `OUTPUT_SCHEMA` setting (`none`, `compact`, `full`, default `none`). `none` publishes no `outputSchema`:
+  the `list_*` and `get_*` descriptions summarise the returned fields instead and `describe_model` stays
+  available in `per_model` mode. `compact` publishes output schemas with their structure and everything
+  documented in the models and the admin, describing the envelope the library adds once per schema instead of
+  once per property. `full` describes every envelope property.
 - `TOOLS_LIST_PAGE_SIZE` setting: paginates `tools/list` with `nextCursor`. Off by default, because some
   clients only read the first page.
 
@@ -25,6 +26,17 @@ output schemas, with the model and admin documentation kept.
 
 ### Changed
 
+- `outputSchema` is no longer published by default, because most clients do not show it to the model. Tool
+  results are unchanged. Set `OUTPUT_SCHEMA` to `compact` or `full` to publish output schemas; `full` is the
+  closest to 0.2.0.
+- Published schemas have no `type` lists: nullable and multi-type values are an `anyOf` of single types, each
+  with the keywords that apply to it.
+- Published schemas have no `x-*` keywords (`x-related-model`, `x-unique`, `x-primary-key`, `x-max-digits`,
+  `x-decimal-places`, `x-readonly-reason`, `x-generic-relation`), which strict validators refuse. The
+  information is in the `description` of the field. The schemas returned as data by `describe_model` keep them.
+- Choices state their `type` (`string` or `integer`) next to the `oneOf` of labelled constants, so form
+  renderers show a select. An optional text choice with a blank option no longer also accepts `null` in its
+  schema. The `action` of `run_*_action` also carries an `enum`.
 - Tool definitions no longer contain values read from the data. Relation filters
   (`RelatedFieldListFilter`, `RelatedOnlyFieldListFilter`) take a primary key and name the related model
   instead of listing the current objects; `AllValuesFieldListFilter` takes any value of the field type;
@@ -35,8 +47,6 @@ output schemas, with the model and admin documentation kept.
   an enum of `"True"` and `"False"`.
 - JSON-RPC responses and the text content of tool results are serialized without insignificant whitespace and
   without ASCII escapes (UTF-8).
-- The default output schemas no longer describe each envelope property; set `OUTPUT_SCHEMA` to `full` for the
-  0.2.0 schemas.
 - `ordering` of the `list_*` tools is an `enum` of the sortable columns, each with its `-` variant, instead of
   a `oneOf` of labelled constants; header labels that differ from the column name are in its description.
 - The named filters of the `list_*` tools no longer repeat their title and parameter name in a description.
