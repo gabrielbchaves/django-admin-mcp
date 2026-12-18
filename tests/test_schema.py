@@ -6,7 +6,7 @@ from django.test import Client
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import ValidationError
 
-from django_admin_mcp.schema import form_field_schema
+from django_mcp_admin.schema import form_field_schema
 
 from .conftest import tool_definitions
 from .test_parity import gadget_data

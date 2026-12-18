@@ -1,10 +1,10 @@
 ---
 name: release
-description: Release a new django-admin-mcp version by bumping its uv-managed version, tagging the merged commit, and monitoring the GitHub Actions release workflow.
+description: Release a new django-mcp-admin version by bumping its uv-managed version, tagging the merged commit, and monitoring the GitHub Actions release workflow.
 disable-model-invocation: true
 ---
 
-# Release django-admin-mcp
+# Release django-mcp-admin
 
 Releasing publishes the package to PyPI and creates a GitHub Release. Do not push a release tag unless the user has explicitly approved publishing that version.
 
@@ -44,7 +44,7 @@ Releasing publishes the package to PyPI and creates a GitHub Release. Do not pus
    ```console
    uv sync --frozen
    uv run pre-commit run --all-files
-   uv run mypy src/django_admin_mcp
+   uv run mypy src/django_mcp_admin
    uv run pytest tests/
    uv build
    ```

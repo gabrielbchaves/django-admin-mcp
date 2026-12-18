@@ -5,7 +5,7 @@ from django.urls import URLPattern, path
 from . import oauth
 from .views import AdminMCPView
 
-app_name = "django_admin_mcp"
+app_name = "django_mcp_admin"
 
 urlpatterns = [
     path("", AdminMCPView.as_view(), name="mcp"),

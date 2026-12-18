@@ -289,7 +289,7 @@ class AuthorizeView(OAuthView):
     ) -> HttpResponse:
         return TemplateResponse(
             request,
-            f"django_admin_mcp/{template}",
+            f"django_mcp_admin/{template}",
             {**self.admin_site.each_context(request), **context},
             status=status,
         )

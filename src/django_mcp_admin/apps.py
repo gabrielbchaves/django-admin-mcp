@@ -3,8 +3,8 @@ from django.utils.translation import gettext_lazy as _
 
 
 class DjangoAdminMcpConfig(AppConfig):
-    """Django app config for django_admin_mcp."""
+    """Django app config for django_mcp_admin."""
 
-    name = "django_admin_mcp"
-    verbose_name = _("Admin MCP")
+    name = "django_mcp_admin"
+    verbose_name = _("MCP Admin")
     default_auto_field = "django.db.models.BigAutoField"

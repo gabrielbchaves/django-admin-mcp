@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support Python 3.12 to 3.15 and Django 5.2 to 6.1.
 - Serve the Django admin as an MCP server over the Streamable HTTP transport, implemented with plain Django.
 - Support MCP protocol revisions `2025-03-26`, `2025-06-18`, `2025-11-25` and the stateless `2026-07-28`.
 - Expose admin tools to list models, describe a ModelAdmin, list, search, filter, sort and paginate objects,
@@ -25,4 +26,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registration, authorization code with PKCE through the admin login, rotating refresh tokens and revocation.
 - Add `mcp_urls()` to mount the endpoint, OAuth endpoints and `.well-known` documents.
 
-[Unreleased]: https://github.com/gabrielbchaves/django-admin-mcp/commits/main
+[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/commits/main

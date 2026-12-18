@@ -10,8 +10,8 @@ from django.contrib.auth.models import User
 from django.test import Client
 from django.utils import timezone
 
-from django_admin_mcp.models import AccessToken, AuthorizationCode, OAuthClient, RefreshToken
-from django_admin_mcp.oauth import add_query, redirect_uri_allowed, valid_redirect_uri
+from django_mcp_admin.models import AccessToken, AuthorizationCode, OAuthClient, RefreshToken
+from django_mcp_admin.oauth import add_query, redirect_uri_allowed, valid_redirect_uri
 
 from .conftest import make_staff, post_mcp
 
@@ -103,7 +103,7 @@ def test_metadata_documents(client: Client) -> None:
         "resource": f"{BASE}/admin/mcp",
         "authorization_servers": [f"{BASE}/admin/mcp"],
         "bearer_methods_supported": ["header"],
-        "resource_name": "django-admin-mcp",
+        "resource_name": "django-mcp-admin",
     }
     assert client.get("/admin/mcp/.well-known/oauth-protected-resource").json() == resource
     server = client.get("/.well-known/oauth-authorization-server/admin/mcp").json()
@@ -121,7 +121,7 @@ def test_metadata_documents(client: Client) -> None:
 
 
 def test_registration_can_be_disabled(client: Client, settings) -> None:
-    settings.DJANGO_ADMIN_MCP = {"OAUTH_DYNAMIC_REGISTRATION": False}
+    settings.DJANGO_MCP_ADMIN = {"OAUTH_DYNAMIC_REGISTRATION": False}
     assert register(client).status_code == 404
     assert (
         "registration_endpoint" not in client.get("/.well-known/oauth-authorization-server/admin/mcp").json()

@@ -1,4 +1,4 @@
-# django-admin-mcp
+# django-mcp-admin
 
 A reusable Django app that exposes your Django admin as a [Model Context Protocol](https://modelcontextprotocol.io)
 (MCP) server at `/admin/mcp`, so AI agents and MCP clients can do what a staff user can do in the admin, and
@@ -21,7 +21,7 @@ nothing more.
 ## Installation
 
 ```bash
-pip install django-admin-mcp
+pip install django-mcp-admin
 ```
 
 ## Setup
@@ -32,7 +32,7 @@ pip install django-admin-mcp
 INSTALLED_APPS = [
     ...
     "django.contrib.admin",
-    "django_admin_mcp",
+    "django_mcp_admin",
 ]
 ```
 
@@ -46,7 +46,7 @@ Add the MCP URLs **before** the admin URLs, otherwise the admin catch-all view a
 from django.contrib import admin
 from django.urls import path
 
-from django_admin_mcp.urls import mcp_urls
+from django_mcp_admin.urls import mcp_urls
 
 urlpatterns = [
     *mcp_urls(),
@@ -66,7 +66,7 @@ urlpatterns = [
 ]
 ```
 
-`path("admin/mcp", include("django_admin_mcp.urls"))` still works if you only want the endpoint (session and
+`path("admin/mcp", include("django_mcp_admin.urls"))` still works if you only want the endpoint (session and
 bearer tokens, no OAuth discovery).
 
 ## Tools
@@ -124,7 +124,7 @@ creates sessions, and bearer requests are not CSRF-checked since browsers do not
 ```python
 AUTHENTICATION_BACKENDS = [
     "django.contrib.auth.backends.ModelBackend",
-    "django_admin_mcp.backends.AccessTokenBackend",
+    "django_mcp_admin.backends.AccessTokenBackend",
 ]
 ```
 
@@ -150,7 +150,7 @@ You can also create a long-lived token for a staff user (shown once; only its SH
 python manage.py create_mcp_token alice --name laptop --expires-in-days 30
 ```
 
-Tokens and OAuth clients are listed and revoked in the admin under **Admin MCP**. A token stops working as soon
+Tokens and OAuth clients are listed and revoked in the admin under **MCP Admin**. A token stops working as soon
 as the user is deactivated or loses staff status.
 
 ## Client configuration
@@ -177,7 +177,7 @@ With a token from `create_mcp_token`:
       "type": "http",
       "url": "https://example.com/admin/mcp",
       "headers": {
-        "Authorization": "Bearer ${DJANGO_ADMIN_MCP_TOKEN}"
+        "Authorization": "Bearer ${DJANGO_MCP_ADMIN_TOKEN}"
       }
     }
   }
@@ -186,10 +186,10 @@ With a token from `create_mcp_token`:
 
 ## Settings reference
 
-All settings live in an optional `DJANGO_ADMIN_MCP` dict:
+All settings live in an optional `DJANGO_MCP_ADMIN` dict:
 
 ```python
-DJANGO_ADMIN_MCP = {
+DJANGO_MCP_ADMIN = {
     "ALLOWED_ORIGINS": ["https://tools.example.com"],
     "SERVER_NAME": "my-project-admin",
     "INSTRUCTIONS": "Prefer drafts; never delete orders.",
@@ -206,7 +206,7 @@ DJANGO_ADMIN_MCP = {
 | Key | Default | Description |
 |---|---|---|
 | `ALLOWED_ORIGINS` | `[]` | Extra origins allowed in the `Origin` header. Same-origin is always allowed; requests without `Origin` (non-browser clients) are allowed |
-| `SERVER_NAME` | `"django-admin-mcp"` | Name reported in `serverInfo` |
+| `SERVER_NAME` | `"django-mcp-admin"` | Name reported in `serverInfo` |
 | `INSTRUCTIONS` | `None` | Instructions returned to clients on `initialize` / `server/discover` |
 | `DEFAULT_PAGE_SIZE` | `20` | Page size of `list_objects` when none is given |
 | `MAX_PAGE_SIZE` | `100` | Upper bound for `page_size` |
@@ -246,7 +246,7 @@ DJANGO_ADMIN_MCP = {
 uv sync
 uv run pre-commit install
 uv run pytest tests/
-uv run mypy src/django_admin_mcp
+uv run mypy src/django_mcp_admin
 ```
 
 End-to-end tests run the demo project with `live_server` and drive it with a small MCP client

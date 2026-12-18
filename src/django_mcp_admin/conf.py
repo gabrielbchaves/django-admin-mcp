@@ -4,7 +4,7 @@ from django.conf import settings
 
 DEFAULTS: dict[str, Any] = {
     "ALLOWED_ORIGINS": [],
-    "SERVER_NAME": "django-admin-mcp",
+    "SERVER_NAME": "django-mcp-admin",
     "INSTRUCTIONS": None,
     "MAX_PAGE_SIZE": 100,
     "DEFAULT_PAGE_SIZE": 20,
@@ -17,5 +17,5 @@ DEFAULTS: dict[str, Any] = {
 
 
 def get_setting(name: str) -> Any:
-    """Return a ``DJANGO_ADMIN_MCP`` setting, falling back to its default."""
-    return getattr(settings, "DJANGO_ADMIN_MCP", {}).get(name, DEFAULTS[name])
+    """Return a ``DJANGO_MCP_ADMIN`` setting, falling back to its default."""
+    return getattr(settings, "DJANGO_MCP_ADMIN", {}).get(name, DEFAULTS[name])

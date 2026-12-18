@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.urls import path
 from library.admin import restricted_site
 
-from django_admin_mcp.urls import mcp_urls
+from django_mcp_admin.urls import mcp_urls
 
 urlpatterns = [
     *mcp_urls(),

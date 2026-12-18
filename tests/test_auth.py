@@ -7,7 +7,7 @@ from django.core.management import CommandError, call_command
 from django.test import Client
 from django.utils import timezone
 
-from django_admin_mcp.models import AccessToken
+from django_mcp_admin.models import AccessToken
 
 from .conftest import make_staff, post_mcp
 
@@ -126,5 +126,5 @@ def test_create_mcp_token_command_rejects_unknown_or_non_staff() -> None:
 
 
 def test_token_admin_cannot_add(super_client: Client) -> None:
-    assert super_client.get("/admin/django_admin_mcp/accesstoken/add/").status_code == 403
-    assert super_client.get("/admin/django_admin_mcp/accesstoken/").status_code == 200
+    assert super_client.get("/admin/django_mcp_admin/accesstoken/add/").status_code == 403
+    assert super_client.get("/admin/django_mcp_admin/accesstoken/").status_code == 200

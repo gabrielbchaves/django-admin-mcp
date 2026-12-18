@@ -276,7 +276,7 @@ class AdminMCPView(View):
                 "isError": True,
             }
         except Exception:
-            logger.exception("Admin MCP tool %s failed", name)
+            logger.exception("MCP Admin tool %s failed", name)
             error = {"error": "Internal error while running the tool."}
             return {
                 "content": [{"type": "text", "text": json.dumps(error)}],

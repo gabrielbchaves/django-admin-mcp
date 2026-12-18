@@ -4,12 +4,12 @@ import django.db.models.deletion
 from django.conf import settings
 from django.db import migrations, models
 
-import django_admin_mcp.models
+import django_mcp_admin.models
 
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("django_admin_mcp", "0001_initial"),
+        ("django_mcp_admin", "0001_initial"),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 
@@ -26,7 +26,7 @@ class Migration(migrations.Migration):
                 (
                     "client_id",
                     models.CharField(
-                        default=django_admin_mcp.models.generate_client_id,
+                        default=django_mcp_admin.models.generate_client_id,
                         max_length=64,
                         unique=True,
                         verbose_name="client ID",
@@ -70,7 +70,7 @@ class Migration(migrations.Migration):
                     models.ForeignKey(
                         on_delete=django.db.models.deletion.CASCADE,
                         related_name="codes",
-                        to="django_admin_mcp.oauthclient",
+                        to="django_mcp_admin.oauthclient",
                     ),
                 ),
             ],
@@ -89,7 +89,7 @@ class Migration(migrations.Migration):
                 null=True,
                 on_delete=django.db.models.deletion.CASCADE,
                 related_name="access_tokens",
-                to="django_admin_mcp.oauthclient",
+                to="django_mcp_admin.oauthclient",
                 verbose_name="OAuth client",
             ),
         ),
@@ -113,7 +113,7 @@ class Migration(migrations.Migration):
                         null=True,
                         on_delete=django.db.models.deletion.SET_NULL,
                         related_name="refresh_tokens",
-                        to="django_admin_mcp.accesstoken",
+                        to="django_mcp_admin.accesstoken",
                     ),
                 ),
                 (
@@ -121,7 +121,7 @@ class Migration(migrations.Migration):
                     models.ForeignKey(
                         on_delete=django.db.models.deletion.CASCADE,
                         related_name="refresh_tokens",
-                        to="django_admin_mcp.oauthclient",
+                        to="django_mcp_admin.oauthclient",
                     ),
                 ),
                 (

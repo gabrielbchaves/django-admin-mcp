@@ -13,7 +13,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
-    "django_admin_mcp",
+    "django_mcp_admin",
     "library",
 ]
 
@@ -28,7 +28,7 @@ MIDDLEWARE = [
 
 AUTHENTICATION_BACKENDS = [
     "django.contrib.auth.backends.ModelBackend",
-    "django_admin_mcp.backends.AccessTokenBackend",
+    "django_mcp_admin.backends.AccessTokenBackend",
 ]
 
 ROOT_URLCONF = "example_project.urls"

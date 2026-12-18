@@ -3,7 +3,7 @@ import json
 import pytest
 from django.test import Client
 
-from django_admin_mcp import __version__
+from django_mcp_admin import __version__
 
 from .conftest import MCP_URL, post_mcp
 
@@ -21,7 +21,7 @@ def test_initialize_negotiates_supported_version(super_client: Client) -> None:
     assert response.status_code == 200
     assert body["id"] == 1
     assert body["result"]["protocolVersion"] == "2025-06-18"
-    assert body["result"]["serverInfo"] == {"name": "django-admin-mcp", "version": __version__}
+    assert body["result"]["serverInfo"] == {"name": "django-mcp-admin", "version": __version__}
     assert body["result"]["capabilities"] == {"tools": {"listChanged": False}}
     assert response["MCP-Protocol-Version"] == "2025-06-18"
 
@@ -32,7 +32,7 @@ def test_initialize_falls_back_to_latest_session_version(super_client: Client) -
 
 
 def test_initialize_includes_instructions(super_client: Client, settings) -> None:
-    settings.DJANGO_ADMIN_MCP = {"INSTRUCTIONS": "Be careful."}
+    settings.DJANGO_MCP_ADMIN = {"INSTRUCTIONS": "Be careful."}
     response = post_mcp(super_client, "initialize", {"protocolVersion": "2025-11-25"})
     assert response.json()["result"]["instructions"] == "Be careful."
 
@@ -86,7 +86,7 @@ def test_stateless_discover(super_client: Client) -> None:
     result = response.json()["result"]
     assert result["resultType"] == "complete"
     assert "2026-07-28" in result["supportedVersions"]
-    assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "django-admin-mcp"
+    assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "django-mcp-admin"
     assert result["cacheScope"] == "private"
 
 
@@ -184,7 +184,7 @@ def test_same_origin_is_allowed(super_client: Client) -> None:
 
 
 def test_configured_origin_is_allowed(super_client: Client, settings) -> None:
-    settings.DJANGO_ADMIN_MCP = {"ALLOWED_ORIGINS": ["https://tools.example"]}
+    settings.DJANGO_MCP_ADMIN = {"ALLOWED_ORIGINS": ["https://tools.example"]}
     assert post_mcp(super_client, "ping", headers={"Origin": "https://tools.example"}).status_code == 200
 
 

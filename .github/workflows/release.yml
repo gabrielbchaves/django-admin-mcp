@@ -25,7 +25,7 @@ jobs:
         run: uv sync --frozen
 
       - name: Run mypy
-        run: uv run mypy src/django_admin_mcp
+        run: uv run mypy src/django_mcp_admin
 
       - name: Run tests
         run: uv run pytest tests/

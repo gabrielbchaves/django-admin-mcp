@@ -1,5 +1,5 @@
 [project]
-name = "django-admin-mcp"
+name = "django-mcp-admin"
 version = "0.1.0"
 description = "Expose the Django admin as a Model Context Protocol (MCP) server, with the same login and permissions"
 readme = "README.md"
@@ -27,15 +27,16 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
     "Typing :: Typed",
 ]
 
 [project.urls]
-Homepage = "https://github.com/gabrielbchaves/django-admin-mcp"
-Repository = "https://github.com/gabrielbchaves/django-admin-mcp"
-Changelog = "https://github.com/gabrielbchaves/django-admin-mcp/blob/main/CHANGELOG.md"
-Issues = "https://github.com/gabrielbchaves/django-admin-mcp/issues"
+Homepage = "https://github.com/gabrielbchaves/django-mcp-admin"
+Repository = "https://github.com/gabrielbchaves/django-mcp-admin"
+Changelog = "https://github.com/gabrielbchaves/django-mcp-admin/blob/main/CHANGELOG.md"
+Issues = "https://github.com/gabrielbchaves/django-mcp-admin/issues"
 
 [dependency-groups]
 dev = [
@@ -54,7 +55,7 @@ requires = ["uv_build>=0.10.2,<0.11.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "django_admin_mcp"
+module-name = "django_mcp_admin"
 
 [tool.mypy]
 plugins = ["mypy_django_plugin.main"]
@@ -107,11 +108,11 @@ ignore = [
 "**/migrations/**" = ["D", "RUF012", "E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["django_admin_mcp"]
+known-first-party = ["django_mcp_admin"]
 
 [tool.ruff.lint.pylint]
 max-args = 8
 
 [tool.coverage.run]
-source = ["src/django_admin_mcp"]
+source = ["src/django_mcp_admin"]
 omit = ["*/migrations/*"]

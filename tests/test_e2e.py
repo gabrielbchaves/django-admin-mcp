@@ -1,7 +1,7 @@
 import pytest
 from django.contrib.auth.models import User
 
-from django_admin_mcp.models import AccessToken
+from django_mcp_admin.models import AccessToken
 
 from .e2e import E2EClient, bearer_scenario, session_scenario, tools_scenario
 

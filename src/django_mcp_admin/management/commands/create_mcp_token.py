@@ -5,7 +5,7 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.utils import timezone
 
-from django_admin_mcp.models import AccessToken
+from django_mcp_admin.models import AccessToken
 
 
 class Command(BaseCommand):

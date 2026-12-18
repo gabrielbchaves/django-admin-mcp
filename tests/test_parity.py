@@ -286,7 +286,7 @@ def test_action_returning_a_file(
 def test_action_response_size_limit(
     super_client: Client, call_tool: McpCall, library_data: dict[str, Any], settings
 ) -> None:
-    settings.DJANGO_ADMIN_MCP = {"MAX_RESPONSE_BYTES": 5}
+    settings.DJANGO_MCP_ADMIN = {"MAX_RESPONSE_BYTES": 5}
     result = call_tool(
         super_client,
         "run_action",

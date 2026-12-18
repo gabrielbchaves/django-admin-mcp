@@ -46,7 +46,7 @@ class AccessToken(models.Model):
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
-        related_name="admin_mcp_tokens",
+        related_name="mcp_admin_tokens",
         verbose_name=_("user"),
     )
     name = models.CharField(_("name"), max_length=100)

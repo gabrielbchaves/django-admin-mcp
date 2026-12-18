@@ -199,7 +199,7 @@ def test_list_objects_rejects_what_the_admin_rejects(
 def test_list_objects_bool_filter_and_page_size_cap(
     super_client: Client, call_tool: McpCall, library_data: dict[str, Any], settings
 ) -> None:
-    settings.DJANGO_ADMIN_MCP = {"MAX_PAGE_SIZE": 1}
+    settings.DJANGO_MCP_ADMIN = {"MAX_PAGE_SIZE": 1}
     result = call_tool(super_client, "list_objects", {"model": "library.book", "page_size": 50})
     assert result["structuredContent"]["page_size"] == 1
     result = call_tool(
