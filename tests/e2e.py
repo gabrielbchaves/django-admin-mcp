@@ -15,6 +15,8 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
+import jsonschema
+
 PROTOCOL = "2025-11-25"
 STATELESS = "2026-07-28"
 REDIRECT_URI = "http://127.0.0.1:53682/callback"
@@ -211,14 +213,29 @@ class ToolRunner:
         self.client = client
         self.headers = {"Authorization": f"Bearer {token}"}
         self.called: list[str] = []
+        tools = client.rpc("tools/list", headers=self.headers).json()["result"]["tools"]
+        self.schemas = {tool["name"]: tool["outputSchema"] for tool in tools}
+        self.per_model = "list_library_book" in self.schemas
 
     def call(self, name: str, arguments: dict[str, Any], *, expect_error: bool = False) -> Any:
         response = self.client.rpc("tools/call", {"name": name, "arguments": arguments}, headers=self.headers)
         assert response.status == 200, response.text
         result = response.json()["result"]
         assert result["isError"] is expect_error, result
+        if not expect_error:
+            jsonschema.validate(result["structuredContent"], self.schemas[name])
+
         self.called.append(name)
         return result["structuredContent"]
+
+    def model_call(self, kind: str, label: str, arguments: dict[str, Any]) -> Any:
+        if not self.per_model:
+            generic = {"list": "list_objects", "get": "get_object", "action": "run_action"}[kind]
+            return self.call(generic, {"model": label, **arguments})
+
+        fragment = label.replace(".", "_")
+        name = f"run_{fragment}_action" if kind == "action" else f"{kind}_{fragment}"
+        return self.call(name, arguments)
 
 
 def session_scenario(client: E2EClient, username: str, password: str) -> None:
@@ -256,9 +273,11 @@ def tools_scenario(client: E2EClient, token: str) -> list[str]:
     run = ToolRunner(client, token)
     tools = client.rpc("tools/list", headers=run.headers).json()["result"]["tools"]
     names = {tool["name"] for tool in tools}
-    assert {"create_library_book", "run_action", "autocomplete", "change_password"} <= names
+    assert {"create_library_book", "autocomplete", "change_password"} <= names
     run.call("list_models", {})
-    run.call("describe_model", {"model": "library.book"})
+    if not run.per_model:
+        run.call("describe_model", {"model": "library.book"})
+
     author = run.call("create_library_author", {"data": {"name": "E2E Author"}})
     tag = run.call("create_library_tag", {"data": {"name": "e2e"}})
     found = run.call("autocomplete", {"model": "library.book", "field": "author", "term": "E2E"})
@@ -277,7 +296,7 @@ def tools_scenario(client: E2EClient, token: str) -> list[str]:
         },
     )
     other = run.call("create_library_book", {"data": {"title": "E2E Other", "author": author["pk"]}})
-    fetched = run.call("get_object", {"model": "library.book", "pk": book["pk"]})
+    fetched = run.model_call("get", "library.book", {"pk": book["pk"]})
     assert fetched["fields"]["slug"] == "e2e-book"
     assert fetched["fields"]["cover"].startswith("covers/cover")
     chapter_pk = fetched["inlines"]["chapters"]["rows"][0]["pk"]
@@ -293,15 +312,15 @@ def tools_scenario(client: E2EClient, token: str) -> list[str]:
         "update_library_book", {"pk": book["pk"], "save_as_new": True, "data": {"title": "E2E Copy"}}
     )
     assert copy["created"] is True
-    listed = run.call("list_objects", {"model": "library.book", "search": "E2E", "ordering": ["title"]})
+    listed = run.model_call("list", "library.book", {"search": "E2E", "ordering": ["title"]})
     assert [row["str"] for row in listed["results"]] == ["E2E Book", "E2E Copy", "E2E Other"]
     run.call("bulk_edit_library_book", {"rows": [{"pk": other["pk"], "price": "9.99"}]})
-    page = run.call("run_action", {"model": "library.book", "action": "apply_discount", "pks": [book["pk"]]})
+    page = run.model_call("action", "library.book", {"action": "apply_discount", "pks": [book["pk"]]})
     assert page["status"] == "page"
-    done = run.call(
-        "run_action",
+    done = run.model_call(
+        "action",
+        "library.book",
         {
-            "model": "library.book",
             "action": "apply_discount",
             "pks": [book["pk"]],
             "confirm": True,
@@ -309,17 +328,14 @@ def tools_scenario(client: E2EClient, token: str) -> list[str]:
         },
     )
     assert done["status"] == "done"
-    exported = run.call(
-        "run_action", {"model": "library.book", "action": "export_report", "pks": [book["pk"]]}
-    )
+    exported = run.model_call("action", "library.book", {"action": "export_report", "pks": [book["pk"]]})
     assert base64.b64decode(exported["file"]["content_base64"]).startswith(b"id,title")
-    preview = run.call(
-        "run_action", {"model": "library.book", "action": "delete_selected", "pks": [copy["pk"]]}
-    )
+    preview = run.model_call("action", "library.book", {"action": "delete_selected", "pks": [copy["pk"]]})
     assert preview["status"] == "page"
-    run.call(
-        "run_action",
-        {"model": "library.book", "action": "delete_selected", "pks": [copy["pk"]], "confirm": True},
+    run.model_call(
+        "action",
+        "library.book",
+        {"action": "delete_selected", "pks": [copy["pk"]], "confirm": True},
     )
     history = run.call("get_object_history", {"model": "library.book", "pk": book["pk"]})
     assert [entry["action"] for entry in history["history"]] == ["change", "addition"]

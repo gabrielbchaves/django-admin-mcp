@@ -71,6 +71,7 @@ django_settings_module = "django.conf.global_settings"
 DJANGO_SETTINGS_MODULE = "tests.settings"
 pythonpath = [".", "test-app"]
 addopts = "--cov --cov-report=term-missing"
+markers = ["per_model: run with TOOL_MODE per_model"]
 
 [tool.ruff]
 target-version = "py312"

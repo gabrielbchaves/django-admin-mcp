@@ -1,6 +1,8 @@
 import uuid
 
 from django.conf import settings
+from django.contrib.contenttypes.fields import GenericForeignKey
+from django.contrib.contenttypes.models import ContentType
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db import models
 
@@ -52,6 +54,7 @@ class Chapter(models.Model):
 
     class Meta:
         ordering = ("number",)
+        unique_together = (("book", "number"),)
 
     def __str__(self) -> str:
         return f"{self.number}. {self.title}"
@@ -99,3 +102,47 @@ class Gadget(models.Model):
 
     def __str__(self) -> str:
         return self.name
+
+
+class Note(models.Model):
+    """A free-form note attached to any object of the library."""
+
+    class Priority(models.TextChoices):
+        LOW = "low", "Low priority"
+        HIGH = "high", "High priority"
+
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, verbose_name="attached to type")
+    object_id = models.PositiveBigIntegerField(verbose_name="attached to id")
+    target = GenericForeignKey("content_type", "object_id")
+    text = models.TextField(help_text="Markdown is allowed.")
+    priority = models.CharField(max_length=10, choices=Priority, help_text="How urgent the note is.")
+
+    class Meta:
+        verbose_name = "note"
+        verbose_name_plural = "notes"
+        ordering = ("-id",)
+
+    def __str__(self) -> str:
+        return self.text[:30]
+
+
+class AuditEvent(models.Model):
+    """An immutable audit trail entry, recorded by the application."""
+
+    class Kind(models.TextChoices):
+        LOGIN = "login", "Login"
+        EXPORT = "export", "Data export"
+
+    kind = models.CharField(max_length=10, choices=Kind, verbose_name="event kind")
+    actor = models.ForeignKey(Author, on_delete=models.PROTECT, help_text="Who triggered the event.")
+    happened_at = models.DateTimeField(verbose_name="happened at")
+    details = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        verbose_name = "audit event"
+        verbose_name_plural = "audit events"
+        ordering = ("-happened_at",)
+        constraints = (models.UniqueConstraint(fields=("actor", "happened_at"), name="unique_actor_moment"),)
+
+    def __str__(self) -> str:
+        return f"{self.get_kind_display()} by {self.actor}"

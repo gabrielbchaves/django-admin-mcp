@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+Schema completeness: everything documented in the models, the `ModelAdmin` and the actions reaches the agent,
+preferably through the tool schemas. Read the *Changed* section: relation values have a new shape.
+
+### Added
+
+- `TOOL_MODE` setting (`per_model`, `generic`, `auto`, default `auto`) and `MAX_TOOLS_LIST_BYTES`.
+- Per-model read tools `list_<app>_<model>`, `get_<app>_<model>` and `run_<app>_<model>_action`. Their schemas
+  carry the search fields, named filters with labelled choices, date hierarchy, sortable columns with labels,
+  the full read schema of the change form and inlines, and the actions with their labels.
+- Per-model tool descriptions with `verbose_name` / `verbose_name_plural`, docstring, ordering, unique
+  constraints and readonly fields with the reason.
+- Read schemas for every displayed field, also for view-only users: type/format, `verbose_name`, `help_text`,
+  labelled choices, nullability, `x-related-model`, `readOnly` with `x-readonly-reason`.
+- Generic foreign keys are detected and returned as `{model, pk, str}`, with `x-generic-relation` in the schema.
+- `list_display` columns with header label (`@admin.display(description=...)`), source field, boolean and
+  sortable flags.
+- `describe_model` adds `read_schema`, `columns`, `description`, `verbose_name_plural`, `app_label`, `ordering`,
+  `unique_together`, `constraints`, `search` (field, lookup, label), `search_help_text`, filter `parameters`,
+  `date_hierarchy_parameters`, `list_per_page`, `empty_value_display` and `tools_unavailable` (with reasons).
+- Descriptions on every output schema property; `get_object` / `list_objects` output schemas are specific to
+  each model.
+
+### Changed
+
+- Relations are returned as `{"pk", "str", "model"}` everywhere. `get_object` used to return a bare primary key
+  for foreign keys and a list of primary keys for many-to-many fields; `list_objects` returned `{pk, str}`.
+- `list_objects` `columns` is now a list of objects (`name`, `label`, `field`, `boolean`, `sortable`) instead of
+  a list of names.
+- Required choice fields no longer offer the blank `""` choice in input schemas.
+- Action descriptions are interpolated with the model names (`%(verbose_name_plural)s`), like the admin menu.
+- Content type filters only offer the content types present in the data and label them with the model label.
+- The `autocomplete` description explains why view-only models are not listed.
+
 ## [0.1.2] - 2026-12-18
 
 Security release following an audit. Run `python manage.py migrate` after upgrading and read the *Changed* section.
@@ -82,7 +117,8 @@ Security release following an audit. Run `python manage.py migrate` after upgrad
   registration, authorization code with PKCE through the admin login, rotating refresh tokens and revocation.
 - Add `mcp_urls()` to mount the endpoint, OAuth endpoints and `.well-known` documents.
 
-[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/gabrielbchaves/django-mcp-admin/releases/tag/v0.1.0

@@ -9,6 +9,8 @@ from django.test import Client
 from jsonschema import Draft202012Validator
 from library.models import Author, Book, Review, Tag
 
+from django_mcp_admin.conf import DEFAULTS
+
 MCP_URL = "/admin/mcp"
 VERSION = "2025-11-25"
 
@@ -43,6 +45,12 @@ def make_staff(username: str, *codenames: str) -> User:
     user = User.objects.create_user(username, password="pw-fictitious", is_staff=True)  # noqa: S106
     user.user_permissions.set(Permission.objects.filter(codename__in=codenames))
     return user
+
+
+@pytest.fixture(autouse=True)
+def tool_mode(request, monkeypatch) -> None:
+    mode = "per_model" if request.node.get_closest_marker("per_model") else "generic"
+    monkeypatch.setitem(DEFAULTS, "TOOL_MODE", mode)
 
 
 @pytest.fixture(autouse=True)

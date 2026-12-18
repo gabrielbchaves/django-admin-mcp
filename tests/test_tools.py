@@ -101,7 +101,7 @@ def test_tool_not_granted_is_rejected(client: Client, library_data: dict[str, An
 
 def test_describe_model(super_client: Client, call_tool: McpCall, library_data: dict[str, Any]) -> None:
     result = call_tool(super_client, "describe_model", {"model": "library.book"})["structuredContent"]
-    assert result["list_display"] == ["title", "author", "status", "price", "is_expensive"]
+    assert result["list_display"] == ["title", "author", "status", "price", "is_expensive", "chapter_count"]
     assert result["list_editable"] == ["status", "price"]
     assert result["sortable_columns"] == ["title", "author", "status", "price"]
     assert result["search_fields"] == ["title", "author__name"]
@@ -115,6 +115,7 @@ def test_describe_model(super_client: Client, call_tool: McpCall, library_data: 
         "mark_published",
         "export_report",
         "apply_discount",
+        "archive",
     }
     assert set(result["tools"]) == {"create_library_book", "update_library_book", "bulk_edit_library_book"}
     status_filter = next(f for f in result["filters"] if f["title"] == "status")
@@ -138,10 +139,11 @@ def test_list_objects(super_client: Client, call_tool: McpCall, library_data: di
     assert [row["str"] for row in data["results"]] == ["Alpha Book", "Beta Book", "Gamma Book"]
     assert data["results"][1]["fields"] == {
         "title": "Beta Book",
-        "author": {"pk": library_data["bruno"].pk, "str": "Bruno Ficticio"},
+        "author": {"pk": library_data["bruno"].pk, "str": "Bruno Ficticio", "model": "library.author"},
         "status": "published",
         "price": "150.00",
         "is_expensive": True,
+        "chapter_count": 0,
     }
 
 
@@ -215,8 +217,14 @@ def test_get_object(super_client: Client, call_tool: McpCall, library_data: dict
         "structuredContent"
     ]
     assert data["str"] == "Alpha Book"
-    assert data["fields"]["author"] == library_data["ana"].pk
-    assert data["fields"]["tags"] == [library_data["fiction"].pk]
+    assert data["fields"]["author"] == {
+        "pk": library_data["ana"].pk,
+        "str": "Ana Exemplo",
+        "model": "library.author",
+    }
+    assert data["fields"]["tags"] == [
+        {"pk": library_data["fiction"].pk, "str": "fiction", "model": "library.tag"}
+    ]
     assert data["fields"]["price"] == "10.00"
     assert data["fields"]["internal_code"] == ""
     assert data["permissions"] == {"change": True, "delete": True}

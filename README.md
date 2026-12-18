@@ -74,6 +74,36 @@ bearer tokens, no OAuth discovery).
 The tool list is computed per user and per request: a tool only appears when the user can use it, model
 arguments are enums of the models the user may use it on, and the write tools are generated per model.
 
+### Tool modes
+
+`TOOL_MODE` decides how reads and actions are exposed:
+
+- `per_model`: one `list_<app>_<model>`, `get_<app>_<model>` and `run_<app>_<model>_action` tool per model, so
+  the model gets the whole admin context from `tools/list` without calling anything first:
+  - tool descriptions carry `verbose_name` / `verbose_name_plural`, the model docstring, the default ordering,
+    unique constraints and, for create/update, the readonly fields and why they are readonly;
+  - `list_*` inputs describe what `search` searches (`search_fields` with their lookups), every `list_filter`
+    as a named property with its title and labelled choices, date hierarchy parameters, and `ordering` as an
+    enum of the sortable columns with their header labels;
+  - `list_*` outputs describe every column (header label, type, boolean columns); `get_*` outputs describe
+    every change form field (type/format, `verbose_name` as title, `help_text` as description, labelled
+    choices, nullability, relation target) and the inline rows;
+  - `run_*_action` inputs list the available actions with their admin labels.
+
+  `describe_model`, `list_objects`, `get_object` and `run_action` are dropped in this mode: everything they
+  return is already in the per-model schemas.
+- `generic`: the generic `describe_model`, `list_objects`, `get_object` and `run_action` tools with a `model`
+  argument. Smaller `tools/list`; the model calls `describe_model` to learn a model (its result has the same
+  information, including `read_schema`, `columns`, `search`, `tools_unavailable`, ...).
+- `auto` (default): `per_model` while the `tools/list` payload stays under `MAX_TOOLS_LIST_BYTES`, `generic`
+  otherwise.
+
+On the demo app, `tools/list` for a superuser is about 185 KB in `per_model` mode and 100 KB in `generic` mode.
+Shared reference schemas use `$defs`.
+
+Relations are always returned as `{"pk", "str", "model"}` and generic foreign keys as
+`{"model", "pk", "str"}`.
+
 | Tool | Admin equivalent | Permission |
 |---|---|---|
 | `list_models` | Admin index | Any permission on the model (`has_module_permission`) |
@@ -105,11 +135,12 @@ Every registered model is exposed according to the user's permissions. To expose
 
 - `EXCLUDE_MODELS` hides models (`"app_label.model"`) or whole apps (`"app_label"`) from every tool.
 - `EXCLUDE_TOOLS` disables tools by name (`"run_action"`, `"change_password"`, `"create_auth_user"`) or by kind
-  for the per-model ones (`"create"`, `"update"`, `"bulk_edit"`).
+  for the per-model ones (`"create"`, `"update"`, `"bulk_edit"`, `"list"`, `"get"`, `"action"`).
 - A `ModelAdmin` can define `mcp_has_permission(request, tool, obj=None)`. It is consulted in addition to the
   regular permission hooks, with `tool` being one of `describe_model`, `list_objects`, `get_object`,
   `get_object_history`, `create`, `update`, `bulk_edit`, `delete_object`, `run_action`, `autocomplete` or
-  `change_password`. `obj` is given when the tool acts on one object. Return `False` to deny.
+  `change_password` (the per-model `list_*`, `get_*` and `run_*_action` tools use `list_objects`,
+  `get_object` and `run_action`). `obj` is given when the tool acts on one object. Return `False` to deny.
 
 ```python
 class InvoiceAdmin(admin.ModelAdmin):
@@ -283,7 +314,9 @@ DJANGO_MCP_ADMIN = {
 | `OAUTH_ALLOWED_REDIRECT_SCHEMES` | `[]` | Extra private-use redirect URI schemes accepted at dynamic registration, besides reverse-DNS ones |
 | `BASE_URL` | `None` | Public origin (and script prefix) of the site, e.g. `https://example.com`. When set, the OAuth issuer, resource and metadata URLs use it instead of the request `Host` header |
 | `EXCLUDE_MODELS` | `[]` | Models (`app_label.model`) or apps (`app_label`) never exposed through MCP |
-| `EXCLUDE_TOOLS` | `[]` | Tools never exposed, by name or by kind (`create`, `update`, `bulk_edit`) |
+| `EXCLUDE_TOOLS` | `[]` | Tools never exposed, by name or by kind (`create`, `update`, `bulk_edit`, `list`, `get`, `action`) |
+| `TOOL_MODE` | `"auto"` | `per_model`, `generic` or `auto` (see [Tool modes](#tool-modes)) |
+| `MAX_TOOLS_LIST_BYTES` | `300000` | In `auto` mode, largest `tools/list` payload before falling back to `generic` |
 | `REVOKE_TOKENS_ON_PASSWORD_CHANGE` | `True` | Revoke a user's tokens when their password is changed or disabled |
 
 ## Protocol support
