@@ -72,7 +72,7 @@ from .readschema import (
     schema_digest,
 )
 from .responses import ResponseTooLargeError, describe_response
-from .schema import editable_fields, form_schema, model_field_schema, pk_schema
+from .schema import editable_fields, form_schema, model_field_schema, omit_instead_of_null, pk_schema
 from .serialization import (
     dump_json,
     field_value,
@@ -766,8 +766,8 @@ class AdminTools:
                     name=f"update_{tool_label(label)}",
                     title=f"Update {name}",
                     description=f"Update a {name} (`{label}`) through the admin change form. Only the given "
-                    "fields change; inline rows with `pk` are changed (or deleted with `DELETE: true`), rows "
-                    f"without `pk` are added.{writes}",
+                    "fields change and `null` clears an optional one; inline rows with `pk` are changed (or "
+                    f"deleted with `DELETE: true`), rows without `pk` are added.{writes}",
                     input_schema=self._update_schema(model_admin) if with_schemas else empty,
                     output_schema=self._output("save"),
                     handler=self.tool_update,
@@ -788,7 +788,8 @@ class AdminTools:
                     name=f"bulk_edit_{tool_label(label)}",
                     title=f"Bulk edit {model_admin.opts.verbose_name_plural}",
                     description=f"Edit the `list_editable` columns of several {name} objects (`{label}`) at "
-                    f"once, like saving the admin change list.{context}",
+                    "once, like saving the admin change list. Only the given columns change and `null` "
+                    f"clears an optional one.{context}",
                     input_schema=self._bulk_schema(model_admin) if with_schemas else empty,
                     output_schema=self._output("bulk_edit"),
                     handler=self.tool_bulk_edit,
@@ -905,8 +906,12 @@ class AdminTools:
         return schema
 
     def _create_schema(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
-        properties: dict[str, Any] = {"data": self._data_schema(model_admin, None, change=False)}
-        inlines = self._inline_schemas(model_admin, None)
+        data = omit_instead_of_null(self._data_schema(model_admin, None, change=False))
+        properties: dict[str, Any] = {"data": data}
+        inlines = {
+            prefix: {**schema, "items": omit_instead_of_null(schema["items"])}
+            for prefix, schema in self._inline_schemas(model_admin, None).items()
+        }
         if inlines:
             properties["inlines"] = {"type": "object", "properties": inlines, "additionalProperties": False}
 
@@ -2045,7 +2050,7 @@ class AdminTools:
     def _related_filter_schema(self, model: type[models.Model]) -> dict[str, Any]:
         label = model._meta.label_lower
         schema: dict[str, Any] = {
-            "type": ["integer", "string"],
+            **pk_schema(model),
             "x-related-model": label,
             "description": f"Primary key of a `{label}` ({model._meta.verbose_name}).",
         }
@@ -2085,7 +2090,7 @@ class AdminTools:
                 elif param == getattr(spec, "lookup_kwarg_isnull", None):
                     schemas[param] = dict(IS_NULL_SCHEMA)
                 else:
-                    schemas[param] = {"type": FILTER_VALUE_TYPES}
+                    schemas[param] = {"type": "string"}
 
             return schemas
 
@@ -2111,7 +2116,7 @@ class AdminTools:
         elif isinstance(spec, AllValuesFieldListFilter) and isinstance(field_obj, models.Field):
             value = {**model_field_schema(field_obj), "description": "Any value of the field."}
         else:
-            value = {"type": FILTER_VALUE_TYPES}
+            value = {"type": "string"}
 
         return {param: dict(IS_NULL_SCHEMA) if param == is_null else dict(value) for param in parameters}
 

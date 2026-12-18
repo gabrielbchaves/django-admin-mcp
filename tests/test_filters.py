@@ -13,7 +13,6 @@ from django_mcp_admin.conf import DEFAULTS
 from django_mcp_admin.models import AccessToken
 
 from .conftest import McpCall, post_mcp, tool_definitions
-from .strict import types_of
 from .test_tools import login
 
 pytestmark = [pytest.mark.django_db, pytest.mark.per_model]
@@ -54,7 +53,7 @@ def inputs(client: Client) -> str:
 def test_related_filters_take_a_free_primary_key(super_client: Client, data: dict[str, Any]) -> None:
     author = filters(super_client, "list_library_book")["author__id__exact"]
     assert author["title"] == "author"
-    assert author["anyOf"] == [{"type": "integer"}, {"type": "string"}]
+    assert author["type"] == "integer"
     assert "`library.author` (author)" in author["description"]
     assert "`list_library_author`" in author["description"]
     assert "`autocomplete`" in author["description"]
@@ -104,6 +103,19 @@ def test_date_filters_take_iso_values(super_client: Client, data: dict[str, Any]
     }
 
 
+def test_named_filters_have_a_single_type(super_client: Client, data: dict[str, Any]) -> None:
+    tools = tool_definitions(super_client)
+    named = [
+        (name, param, schema)
+        for name, tool in tools.items()
+        if name.startswith("list_") and "filters" in tool["inputSchema"]["properties"]
+        for param, schema in tool["inputSchema"]["properties"]["filters"]["properties"].items()
+    ]
+    assert len(named) > 20
+    for name, param, schema in named:
+        assert schema.get("type") in {"string", "integer"}, (name, param)
+
+
 def test_static_filters_keep_labelled_choices(super_client: Client, data: dict[str, Any]) -> None:
     assert {"const": "draft", "title": "Draft"} in filters(super_client, "list_library_book")[
         "status__exact"
@@ -119,8 +131,7 @@ def test_static_filters_keep_labelled_choices(super_client: Client, data: dict[s
 def test_filter_class_can_declare_dynamic_choices(super_client: Client, data: dict[str, Any]) -> None:
     initial = filters(super_client, "list_library_author")["initial"]
     assert initial["title"] == "initial"
-    assert types_of(initial) == {"string", "integer", "number", "boolean"}
-    assert "oneOf" not in initial
+    assert initial == {"title": "initial", "type": "string"}
 
 
 def test_tool_definitions_do_not_depend_on_the_data(super_client: Client, data: dict[str, Any]) -> None:
