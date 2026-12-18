@@ -9,6 +9,7 @@ from jsonschema.exceptions import ValidationError
 from django_mcp_admin.schema import form_field_schema
 
 from .conftest import tool_definitions
+from .strict import branch, types_of
 from .test_parity import gadget_data
 
 pytestmark = pytest.mark.django_db
@@ -38,42 +39,42 @@ def test_gadget_create_schema(tools: dict[str, Any]) -> None:
     }
     assert props["code"]["pattern"] == r"^[A-Z]{3}-\d{3}$"
     assert props["code"]["maxLength"] == 7
-    assert props["description"]["type"] == ["string", "null"]
+    assert types_of(props["description"]) == {"string", "null"}
     assert props["slug"]["pattern"] == "^[-a-zA-Z0-9_]+$"
-    assert props["email"]["format"] == "email"
-    assert props["website"]["format"] == "uri"
+    assert branch(props["email"], "string")["format"] == "email"
+    assert branch(props["website"], "string")["format"] == "uri"
     assert props["uuid"]["format"] == "uuid"
     assert props["quantity"]["type"] == "integer"
     assert (props["quantity"]["minimum"], props["quantity"]["maximum"]) == (1, 10)
     assert props["stock"]["minimum"] == 0
     assert props["stock"]["default"] == 0
-    assert props["serial"]["type"] == ["integer", "null"]
-    assert props["weight"]["type"] == ["number", "null"]
-    assert props["price"]["pattern"] == r"^-?\d{1,4}(\.\d{1,2})?$"
-    assert (props["price"]["x-max-digits"], props["price"]["x-decimal-places"]) == (6, 2)
+    assert types_of(props["serial"]) == {"integer", "null"}
+    assert types_of(props["weight"]) == {"number", "null"}
+    assert branch(props["price"], "string")["pattern"] == r"^-?\d{1,4}(\.\d{1,2})?$"
+    assert props["price"]["description"] == "At most 6 digits, 2 of them decimal places."
     assert props["active"] == {"type": "boolean", "title": "Active", "default": True}
-    assert props["certified"]["type"] == ["boolean", "null"]
-    assert props["release_date"]["format"] == "date"
-    assert props["launched_at"]["format"] == "date-time"
-    assert props["alarm"]["format"] == "time"
-    assert props["warranty"]["format"] == "duration"
+    assert types_of(props["certified"]) == {"boolean", "null"}
+    assert branch(props["release_date"], "string")["format"] == "date"
+    assert branch(props["launched_at"], "string")["format"] == "date-time"
+    assert branch(props["alarm"], "string")["format"] == "time"
+    assert branch(props["warranty"], "string")["format"] == "duration"
     assert "type" not in props["specs"]
-    assert props["photo"]["type"] == ["object", "null"]
-    assert props["photo"]["required"] == ["filename", "content"]
-    assert props["photo"]["properties"]["content"]["contentEncoding"] == "base64"
-    assert props["manual"]["type"] == ["object", "null"]
-    assert props["ip_address"]["format"] == "ipv4"
+    assert types_of(props["photo"]) == {"object", "null"}
+    assert branch(props["photo"], "object")["required"] == ["filename", "content"]
+    assert branch(props["photo"], "object")["properties"]["content"]["contentEncoding"] == "base64"
+    assert types_of(props["manual"]) == {"object", "null"}
+    assert branch(props["ip_address"], "string")["format"] == "ipv4"
     assert props["size"]["oneOf"] == [{"const": 1, "title": "Small"}, {"const": 2, "title": "Large"}]
     assert props["size"]["default"] == 1
     assert props["category"]["oneOf"] == [
         {"const": "tool", "title": "Tool"},
         {"const": "toy", "title": "Toy"},
     ]
-    assert props["maker"]["type"] == ["integer", "null"]
-    assert props["maker"]["x-related-model"] == "library.author"
+    assert types_of(props["maker"]) == {"integer", "null"}
+    assert "`library.author`" in props["maker"]["description"]
     assert RELATED_HINT in props["maker"]["description"]
-    assert props["tags"]["type"] == ["array", "null"]
-    assert props["tags"]["items"]["x-related-model"] == "library.tag"
+    assert types_of(props["tags"]) == {"array", "null"}
+    assert "`library.tag`" in branch(props["tags"], "array")["items"]["description"]
     assert "description" not in props["tags"]
 
 

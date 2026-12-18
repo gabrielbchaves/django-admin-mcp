@@ -51,6 +51,8 @@ def make_staff(username: str, *codenames: str) -> User:
 def tool_mode(request, monkeypatch) -> None:
     mode = "per_model" if request.node.get_closest_marker("per_model") else "generic"
     monkeypatch.setitem(DEFAULTS, "TOOL_MODE", mode)
+    if not request.node.get_closest_marker("default_output"):
+        monkeypatch.setitem(DEFAULTS, "OUTPUT_SCHEMA", "compact")
 
 
 @pytest.fixture(autouse=True)
@@ -102,7 +104,7 @@ def call_tool() -> McpCall:
         response = post_mcp(client, "tools/call", {"name": name, "arguments": arguments or {}}, **kwargs)
         assert response.status_code == 200, response.content
         result = response.json()["result"]
-        if not result["isError"] and name in definitions:
+        if not result["isError"] and "outputSchema" in definitions.get(name, {}):
             Draft202012Validator(definitions[name]["outputSchema"]).validate(result["structuredContent"])
 
         assert json.loads(result["content"][0]["text"]) == result["structuredContent"]

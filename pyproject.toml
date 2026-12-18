@@ -71,7 +71,10 @@ django_settings_module = "django.conf.global_settings"
 DJANGO_SETTINGS_MODULE = "tests.settings"
 pythonpath = [".", "test-app"]
 addopts = "--cov --cov-report=term-missing"
-markers = ["per_model: run with TOOL_MODE per_model"]
+markers = [
+  "per_model: run with TOOL_MODE per_model",
+  "default_output: run with the default OUTPUT_SCHEMA instead of compact",
+]
 
 [tool.ruff]
 target-version = "py312"

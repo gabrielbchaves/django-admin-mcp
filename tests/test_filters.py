@@ -13,6 +13,7 @@ from django_mcp_admin.conf import DEFAULTS
 from django_mcp_admin.models import AccessToken
 
 from .conftest import McpCall, post_mcp, tool_definitions
+from .strict import types_of
 from .test_tools import login
 
 pytestmark = [pytest.mark.django_db, pytest.mark.per_model]
@@ -53,14 +54,14 @@ def inputs(client: Client) -> str:
 def test_related_filters_take_a_free_primary_key(super_client: Client, data: dict[str, Any]) -> None:
     author = filters(super_client, "list_library_book")["author__id__exact"]
     assert author["title"] == "author"
-    assert author["type"] == ["integer", "string"]
-    assert author["x-related-model"] == "library.author"
+    assert author["anyOf"] == [{"type": "integer"}, {"type": "string"}]
+    assert "`library.author` (author)" in author["description"]
     assert "`list_library_author`" in author["description"]
     assert "`autocomplete`" in author["description"]
     assert "oneOf" not in author
     assert "enum" not in author
     groups = filters(super_client, "list_auth_user")["groups__id__exact"]
-    assert groups["x-related-model"] == "auth.group"
+    assert "`auth.group`" in groups["description"]
     assert "oneOf" not in groups
 
 
@@ -68,11 +69,11 @@ def test_content_type_filter_documents_the_accessible_models(
     super_client: Client, data: dict[str, Any]
 ) -> None:
     content_type = filters(super_client, "list_library_note")["content_type__id__exact"]
-    assert content_type["x-related-model"] == "contenttypes.contenttype"
+    assert "`contenttypes.contenttype`" in content_type["description"]
     assert "oneOf" not in content_type
     book = ContentType.objects.get_for_model(Book)
     assert f"{book.pk} = `library.book`" in content_type["description"]
-    assert "contenttypes.contenttype`," not in content_type["description"]
+    assert "= `contenttypes.contenttype`" not in content_type["description"]
     assert "sessions.session" not in content_type["description"]
 
 
@@ -117,7 +118,9 @@ def test_static_filters_keep_labelled_choices(super_client: Client, data: dict[s
 
 def test_filter_class_can_declare_dynamic_choices(super_client: Client, data: dict[str, Any]) -> None:
     initial = filters(super_client, "list_library_author")["initial"]
-    assert initial == {"title": "initial", "type": ["string", "integer", "number", "boolean"]}
+    assert initial["title"] == "initial"
+    assert types_of(initial) == {"string", "integer", "number", "boolean"}
+    assert "oneOf" not in initial
 
 
 def test_tool_definitions_do_not_depend_on_the_data(super_client: Client, data: dict[str, Any]) -> None:
@@ -219,7 +222,7 @@ def test_models_without_permission_have_no_tools(
 def test_hidden_model_is_not_a_filter_lookup_target(client: Client, data: dict[str, Any]) -> None:
     login(client, "view_book", "view_note")
     author = filters(client, "list_library_book")["author__id__exact"]
-    assert author["x-related-model"] == "library.author"
+    assert "`library.author`" in author["description"]
     assert "list_library_author" not in author["description"]
     content_type = filters(client, "list_library_note")["content_type__id__exact"]["description"]
     assert "`library.book`" in content_type

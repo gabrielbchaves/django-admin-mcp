@@ -21,9 +21,7 @@ V020_GENERIC_BYTES = 93_577
 DOCUMENTATION = (
     "title",
     "description",
-    "x-related-model",
-    "x-generic-relation",
-    "x-readonly-reason",
+    "readOnly",
     "const",
 )
 
@@ -72,22 +70,27 @@ def test_per_model_size_budget(super_client: Client, settings) -> None:
     full = definitions(super_client, settings, "full")
     compact = definitions(super_client, settings, "compact")
     bare = definitions(super_client, settings, "none")
-    assert size(compact) <= 140_000
-    assert size(compact) <= V020_PER_MODEL_BYTES * 0.8
+    assert size(bare) <= 82_000
+    assert size(bare) <= V020_PER_MODEL_BYTES * 0.48
+    assert size(compact) <= 145_000
+    assert size(compact) <= V020_PER_MODEL_BYTES * 0.84
     assert size(compact, "outputSchema") <= size(full, "outputSchema") * 0.72
-    assert size(bare) <= 80_000
-    assert size(bare) <= V020_PER_MODEL_BYTES * 0.45
-    assert size(compact, "name", "description", "inputSchema") <= 60_000
+    assert size(compact, "name", "description", "inputSchema") <= 64_000
 
 
 def test_generic_size_budget(super_client: Client, settings, monkeypatch) -> None:
     monkeypatch.setitem(DEFAULTS, "TOOL_MODE", "generic")
-    assert size(definitions(super_client, settings, "compact")) <= V020_GENERIC_BYTES * 0.95
-    assert size(definitions(super_client, settings, "none")) <= 42_000
+    assert size(definitions(super_client, settings, "compact")) <= V020_GENERIC_BYTES * 0.97
+    assert size(definitions(super_client, settings, "none")) <= 43_000
 
 
-def test_default_is_compact(super_client: Client, settings) -> None:
-    assert tool_definitions(super_client) == definitions(super_client, settings, "compact")
+@pytest.mark.default_output
+def test_default_publishes_no_output_schema(super_client: Client, settings) -> None:
+    assert DEFAULTS["OUTPUT_SCHEMA"] == "none"
+    tools = tool_definitions(super_client)
+    assert not any("outputSchema" in tool for tool in tools.values())
+    assert "Returns `pk`, `str`, `inlines` and `fields`" in tools["get_library_book"]["description"]
+    assert tools == definitions(super_client, settings, "none")
 
 
 def test_compact_keeps_inputs_and_descriptions(super_client: Client, settings) -> None:
@@ -126,22 +129,22 @@ def test_compact_keeps_output_structure(super_client: Client, settings) -> None:
 def test_compact_context_of_a_model(super_client: Client) -> None:
     tools = tool_definitions(super_client)
     book = model_fields(tools["get_library_book"])
-    assert book["fields"]["author"]["x-related-model"] == "library.author"
+    assert book["fields"]["author"]["description"] == "Reference to a `library.author` (author)."
     assert book["fields"]["author"]["$ref"] == "#/$defs/ref"
     assert {"const": "published", "title": "Published"} in book["fields"]["status"]["oneOf"]
-    assert book["fields"]["internal_code"]["x-readonly-reason"].startswith("Listed in the ModelAdmin")
+    assert book["fields"]["internal_code"]["description"].startswith("Read-only: Listed in the ModelAdmin")
     assert book["chapters"]["number"]["title"] == "number"
     ref = tools["get_library_book"]["outputSchema"]["$defs"]["ref"]
     assert set(ref["properties"]) == {"pk", "str", "model"}
     assert ref["description"]
     note = model_fields(tools["list_library_note"])["fields"]
     assert note["is_urgent"]["title"] == "Urgent?"
-    assert note["target"]["x-generic-relation"]["content_type_field"] == "content_type"
+    assert "`content_type` (content type)" in note["target"]["description"]
     gadget = tools["create_library_gadget"]["inputSchema"]["properties"]["data"]["properties"]
     assert gadget["name"]["title"] == "Name"
     assert gadget["name"]["description"] == "Display name."
     assert {"const": "toy", "title": "Toy"} in gadget["category"]["oneOf"]
-    assert gadget["maker"]["x-related-model"] == "library.author"
+    assert "`library.author` (author)" in gadget["maker"]["description"]
     actions = tools["run_library_book_action"]["inputSchema"]["properties"]["action"]["oneOf"]
     assert {"const": "archive", "title": "Archive selected books"} in actions
     filters = tools["list_library_book"]["inputSchema"]["properties"]["filters"]["properties"]

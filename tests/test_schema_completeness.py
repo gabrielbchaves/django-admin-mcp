@@ -74,13 +74,14 @@ def test_output_schema_is_per_model(super_client: Client) -> None:
     branches = tools["get_object"]["outputSchema"]["allOf"]
     book = next(b for b in branches if b["if"]["properties"]["model"]["const"] == "library.book")
     fields = book["then"]["properties"]["fields"]["properties"]
-    assert fields["author"]["x-related-model"] == "library.author"
+    assert "`library.author`" in fields["author"]["description"]
     assert fields["author"]["$ref"] == "#/$defs/ref"
-    assert fields["internal_code"]["x-readonly-reason"] == "Listed in the ModelAdmin `readonly_fields`."
+    assert fields["internal_code"]["readOnly"] is True
+    assert fields["internal_code"]["description"] == "Read-only: Listed in the ModelAdmin `readonly_fields`."
     listing = tools["list_objects"]["outputSchema"]["allOf"]
     book = next(b for b in listing if b["if"]["properties"]["model"]["const"] == "library.book")
     row = book["then"]["properties"]["results"]["items"]["properties"]["fields"]["properties"]
-    assert row["is_expensive"] == {"type": ["boolean", "null"], "title": "Expensive"}
+    assert row["is_expensive"] == {"title": "Expensive", "anyOf": [{"type": "boolean"}, {"type": "null"}]}
 
 
 def test_fk_shape_is_consistent(

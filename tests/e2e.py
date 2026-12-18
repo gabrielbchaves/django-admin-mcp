@@ -214,7 +214,7 @@ class ToolRunner:
         self.headers = {"Authorization": f"Bearer {token}"}
         self.called: list[str] = []
         tools = client.rpc("tools/list", headers=self.headers).json()["result"]["tools"]
-        self.schemas = {tool["name"]: tool["outputSchema"] for tool in tools}
+        self.schemas = {tool["name"]: tool.get("outputSchema") for tool in tools}
         self.per_model = "list_library_book" in self.schemas
 
     def call(self, name: str, arguments: dict[str, Any], *, expect_error: bool = False) -> Any:
@@ -222,7 +222,7 @@ class ToolRunner:
         assert response.status == 200, response.text
         result = response.json()["result"]
         assert result["isError"] is expect_error, result
-        if not expect_error:
+        if not expect_error and self.schemas[name] is not None:
             jsonschema.validate(result["structuredContent"], self.schemas[name])
 
         self.called.append(name)
