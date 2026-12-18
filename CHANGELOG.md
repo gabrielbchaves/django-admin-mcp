@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+Smaller and stricter `tools/list`: on the demo app, 185 KB to 78 KB in `per_model` mode, with the model and
+admin documentation kept and schemas that strict validators (Ajv, MCP Inspector) compile without warnings.
+Read the *Changed* section: output schemas are no longer published by default.
+
+### Added
+
+- `OUTPUT_SCHEMA` setting (`none`, `compact`, `full`, default `none`). `none` publishes no `outputSchema`:
+  the `list_*` and `get_*` descriptions summarise the returned fields instead and `describe_model` stays
+  available in `per_model` mode. `compact` publishes output schemas with their structure and everything
+  documented in the models and the admin, describing the envelope the library adds once per schema instead of
+  once per property. `full` describes every envelope property.
+- `TOOLS_LIST_PAGE_SIZE` setting: paginates `tools/list` with `nextCursor`. Off by default, because some
+  clients only read the first page.
+
+- `mcp_static_choices` attribute on list filter classes, to say whether their choices are fixed.
+- `static` flag on each filter returned by `describe_model`.
+
+### Changed
+
+- `outputSchema` is no longer published by default, because most clients do not show it to the model. Tool
+  results are unchanged. Set `OUTPUT_SCHEMA` to `compact` or `full` to publish output schemas; `full` is the
+  closest to 0.2.0.
+- Published schemas have no `type` lists: nullable and multi-type values are an `anyOf` of single types, each
+  with the keywords that apply to it.
+- Published schemas have no `x-*` keywords (`x-related-model`, `x-unique`, `x-primary-key`, `x-max-digits`,
+  `x-decimal-places`, `x-readonly-reason`, `x-generic-relation`), which strict validators refuse. The
+  information is in the `description` of the field. The schemas returned as data by `describe_model` keep them.
+- `create_*` input schemas no longer list `null` for optional fields: they have their plain type and are left
+  out when empty (a `null` sent anyway is still accepted). `update_*` and `bulk_edit_*` keep `null`, which
+  clears an optional field, and say so in their descriptions.
+- Choices state their `type` (`string` or `integer`) next to the `oneOf` of labelled constants, so form
+  renderers show a select. An optional text choice with a blank option no longer also accepts `null` in its
+  schema. The `action` of `run_*_action` also carries an `enum`.
+- Tool definitions no longer contain values read from the data. Relation filters
+  (`RelatedFieldListFilter`, `RelatedOnlyFieldListFilter`) take a primary key and name the related model
+  instead of listing the current objects; `AllValuesFieldListFilter` takes any value of the field type;
+  content type filters list the models the user can access instead of the content types in use. Filters are
+  published even when the admin hides them for having a single value. Every named filter has a single
+  type.
+- Date filters (`__gte`, `__lt`) take ISO `date` / `date-time` values instead of constants computed when the
+  tools were listed ("Today", "Past 7 days", ...), which were wrong the next day. `__isnull` parameters are
+  an enum of `"True"` and `"False"`.
+- JSON-RPC responses and the text content of tool results are serialized without insignificant whitespace and
+  without ASCII escapes (UTF-8).
+- `ordering` of the `list_*` tools is an `enum` of the sortable columns, each with its `-` variant, instead of
+  a `oneOf` of labelled constants; header labels that differ from the column name are in its description.
+- The named filters of the `list_*` tools no longer repeat their title and parameter name in a description.
+- Per-model tool descriptions: the model label is part of the first sentence, the default ordering is only on
+  `list_*`, docstrings are whitespace-normalised, and a multi-paragraph docstring is published in full on one
+  tool per model while the others carry its first paragraph and name that tool.
+- Input schemas omit an empty `required`.
+- The `description` returned by `describe_model` has the docstring indentation removed.
+
 ## [0.2.0] - 2026-12-18
 
 Schema completeness: everything documented in the models, the `ModelAdmin` and the actions reaches the agent,
@@ -117,7 +172,8 @@ Security release following an audit. Run `python manage.py migrate` after upgrad
   registration, authorization code with PKCE through the admin login, rotating refresh tokens and revocation.
 - Add `mcp_urls()` to mount the endpoint, OAuth endpoints and `.well-known` documents.
 
-[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.0...v0.1.1

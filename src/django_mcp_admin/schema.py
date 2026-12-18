@@ -253,6 +253,25 @@ def _make_nullable(schema: dict[str, Any]) -> None:
             schema["type"] = [*types, "null"]
 
 
+def _without_null(schema: dict[str, Any]) -> dict[str, Any]:
+    result = dict(schema)
+    types = result.get("type")
+    if isinstance(types, list):
+        kept = [name for name in types if name != "null"]
+        result["type"] = kept[0] if len(kept) == 1 else kept
+
+    if "oneOf" in result:
+        result["oneOf"] = [option for option in result["oneOf"] if option != {"type": "null"}]
+
+    return result
+
+
+def omit_instead_of_null(schema: dict[str, Any]) -> dict[str, Any]:
+    """Return an object schema whose optional properties are left out rather than sent as ``null``."""
+    properties = {name: _without_null(prop) for name, prop in schema.get("properties", {}).items()}
+    return {**schema, "properties": properties}
+
+
 def editable_fields(form: forms.BaseForm, exclude: Iterable[str] = ()) -> dict[str, forms.Field]:
     """Return the form fields a client can send values for."""
     skipped = set(exclude)

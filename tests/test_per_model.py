@@ -39,9 +39,10 @@ def test_list_input_schema_carries_admin_config(super_client: Client, notes: dic
     assert status["title"] == "status"
     assert {"const": "draft", "title": "Draft"} in status["oneOf"]
     assert props["filters"]["properties"]["published_at__year"]["type"] == "integer"
-    ordering = props["ordering"]["items"]["oneOf"]
-    assert {"const": "-price", "title": "price (descending)"} in ordering
-    assert "is_expensive" not in {option["const"] for option in ordering}
+    ordering = props["ordering"]["items"]["enum"]
+    assert {"price", "-price"} <= set(ordering)
+    assert "is_expensive" not in ordering
+    assert "prefix `-` for descending" in props["ordering"]["description"]
     assert "books" in tool["description"]
     assert "Default ordering: title." in tool["description"]
 
@@ -50,7 +51,7 @@ def test_list_output_schema_columns(super_client: Client, call_tool: McpCall, no
     tool = tool_definitions(super_client)["list_library_note"]
     fields = tool["outputSchema"]["properties"]["results"]["items"]["properties"]["fields"]["properties"]
     assert fields["is_urgent"]["title"] == "Urgent?"
-    assert fields["target"]["x-generic-relation"]["content_type_field"] == "content_type"
+    assert "`content_type` (content type) and `object_id` (object id)" in fields["target"]["description"]
     assert "$defs" in tool["outputSchema"] or "$ref" not in json.dumps(tool["outputSchema"])
     result = call_tool(super_client, "list_library_note", {"filters": {"priority__exact": "high"}})
     assert result["structuredContent"]["count"] == 1
@@ -62,7 +63,7 @@ def test_get_output_schema_and_call(super_client: Client, call_tool: McpCall, no
     schema = tool["outputSchema"]
     fields = schema["properties"]["fields"]["properties"]
     assert fields["author"]["$ref"] == "#/$defs/ref"
-    assert fields["internal_code"]["x-readonly-reason"] == "Listed in the ModelAdmin `readonly_fields`."
+    assert fields["internal_code"]["description"] == "Read-only: Listed in the ModelAdmin `readonly_fields`."
     assert "chapters" in schema["properties"]["inlines"]["properties"]
     book = notes["cheap"]
     book.chapters.create(number=1, title="Opening")

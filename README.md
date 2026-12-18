@@ -80,26 +80,92 @@ arguments are enums of the models the user may use it on, and the write tools ar
 
 - `per_model`: one `list_<app>_<model>`, `get_<app>_<model>` and `run_<app>_<model>_action` tool per model, so
   the model gets the whole admin context from `tools/list` without calling anything first:
-  - tool descriptions carry `verbose_name` / `verbose_name_plural`, the model docstring, the default ordering,
-    unique constraints and, for create/update, the readonly fields and why they are readonly;
+  - tool descriptions carry the `verbose_name` (or `verbose_name_plural`), the model label, the model
+    docstring, unique constraints, the default ordering (on `list_*`) and, for create/update, the readonly
+    fields and why they are readonly. A long docstring is published in full once per model, on its first tool
+    (`list_*`, else `get_*`, `create_*`, ...); the other tools carry its first paragraph and name that tool;
   - `list_*` inputs describe what `search` searches (`search_fields` with their lookups), every `list_filter`
     as a named property with its title and labelled choices, date hierarchy parameters, and `ordering` as an
-    enum of the sortable columns with their header labels;
-  - `list_*` outputs describe every column (header label, type, boolean columns); `get_*` outputs describe
-    every change form field (type/format, `verbose_name` as title, `help_text` as description, labelled
-    choices, nullability, relation target) and the inline rows;
+    enum of the sortable columns (`-` prefix for descending) with their header labels;
+  - what `list_*` and `get_*` return is described field by field (label, type/format, `help_text`, labelled
+    choices, nullability, relation target, readonly reason, inline rows): in their descriptions by default, or
+    in output schemas (see [Size of `tools/list`](#size-of-toolslist));
   - `run_*_action` inputs list the available actions with their admin labels.
 
-  `describe_model`, `list_objects`, `get_object` and `run_action` are dropped in this mode: everything they
-  return is already in the per-model schemas.
+  `list_objects`, `get_object` and `run_action` are dropped in this mode, and so is `describe_model` when
+  output schemas are published: everything they return is already in the per-model tools.
 - `generic`: the generic `describe_model`, `list_objects`, `get_object` and `run_action` tools with a `model`
   argument. Smaller `tools/list`; the model calls `describe_model` to learn a model (its result has the same
   information, including `read_schema`, `columns`, `search`, `tools_unavailable`, ...).
 - `auto` (default): `per_model` while the `tools/list` payload stays under `MAX_TOOLS_LIST_BYTES`, `generic`
   otherwise.
 
-On the demo app, `tools/list` for a superuser is about 185 KB in `per_model` mode and 100 KB in `generic` mode.
 Shared reference schemas use `$defs`.
+
+### Size of `tools/list`
+
+Most MCP clients show the model only the tool name, description and `inputSchema`; `outputSchema` is used to
+validate results and by clients that generate typed code from tools. MCP also has no way to share a schema
+between tools, so the result envelope of every per-model tool would be repeated. `OUTPUT_SCHEMA` decides what
+is published:
+
+- `none` (default): no `outputSchema`. Results are unchanged (`structuredContent` plus the JSON text). The
+  `list_*` and `get_*` descriptions carry a one-line summary of the returned fields (label, type, choices,
+  relation target, help text, readonly reason), so that documentation reaches the model in every client, and
+  `describe_model` stays available in `per_model` mode for the full read schema.
+- `compact`: output schemas with their whole structure (types, `required`, enums) and everything that comes
+  from your models and admin (titles, help texts, labelled choices, relation targets, readonly reasons,
+  inlines). The envelope the library adds around them is described once, in the `description` of the schema,
+  instead of property by property.
+- `full`: every envelope property carries its own description, in every tool.
+
+`tools/list` of the demo app for a superuser (response bytes; tokens counted with `o200k_base`):
+
+| | 0.2.0 | `none` (default) | `compact` | `full` |
+|---|---|---|---|---|
+| `per_model` | 185 KB / 39.6k | 78 KB / 18.8k | 141 KB / 33.8k | 172 KB / 39.5k |
+| `generic` | 100 KB / 21.4k | 39 KB / 9.4k | 89 KB / 21.0k | 94 KB / 21.8k |
+
+### Schema dialect
+
+Published schemas are plain JSON Schema 2020-12 that strict validators compile without warnings (checked
+against Ajv with its default strict mode, which the TypeScript MCP SDK and the MCP Inspector use):
+
+- no `type` lists: a nullable or multi-type value is an `anyOf` of single types;
+- `null` only where it means something: in `create_*` an optional field has its plain type and is simply
+  left out (sending `null` still works); in `update_*` and `bulk_edit_*`, where leaving a field out keeps its
+  value, optional fields also accept `null`, which clears them. Inline rows follow the tool they are in;
+- no custom keywords: the related model, uniqueness, primary key, decimal precision, readonly reason and
+  generic relation of a field are in its `description` (plus `readOnly` where it applies);
+- choices state their `type` and keep their labels as `oneOf` of `const` / `title`, which form renderers show
+  as a select. The `action` of `run_*_action` also carries a plain `enum`.
+
+The schemas returned as data by `describe_model` (`read_schema`, `add_schema`, ...) keep the richer internal
+form, with `x-related-model`, `x-readonly-reason` and the other `x-*` annotations.
+
+### Filters in the schemas
+
+Tool definitions never contain values read from your data, so they do not go stale and do not leak rows:
+
+- filters with fixed choices (field `choices`, boolean and empty-value filters, `SimpleListFilter.lookups()`)
+  are published with their labelled choices;
+- relation filters (`RelatedFieldListFilter`, `RelatedOnlyFieldListFilter`) take a primary key, name the
+  related model and say which tool finds values. Content type filters list the ids of
+  the models the user can access;
+- `AllValuesFieldListFilter` takes any value of the field type;
+- every named filter has a single type (the related primary key type, the field type, or `string`), so form
+  renderers show it;
+- date filters take ISO values (`format` `date` or `date-time`): `__gte` is an inclusive lower bound, `__lt`
+  an exclusive upper bound;
+- `__isnull` parameters take `"True"` or `"False"`.
+
+A filter is published even when the admin sidebar would hide it for having a single value. If the
+`lookups()` of a `SimpleListFilter` come from the database, set `mcp_static_choices = False` on the class to
+publish a free value instead; `mcp_static_choices = True` does the opposite for a custom filter class whose
+choices are fixed. `describe_model` still returns the choices the admin shows right now, with a `static` flag.
+
+Responses are serialized without insignificant whitespace. `TOOLS_LIST_PAGE_SIZE` paginates `tools/list` with
+`nextCursor`; it is off by default because some clients only read the first page.
 
 Relations are always returned as `{"pk", "str", "model"}` and generic foreign keys as
 `{"model", "pk", "str"}`.
@@ -125,7 +191,8 @@ validators, choices as `oneOf` with labels, relation fields as primary keys of t
 files, regex patterns, `maxLength`, defaults, `help_text`, nullability and `required`. Readonly fields are not
 writable. Files are sent as `{"filename": ..., "content": "<base64>"}` and `null` clears a file.
 
-Results come back as `structuredContent` (matching each tool's `outputSchema`) and as JSON text. Validation
+Results come back as `structuredContent` (matching the tool's `outputSchema` when one is published) and as
+JSON text. Validation
 and permission failures are tool errors (`isError: true`) carrying the form and inline errors. Password hashes
 are never returned: like the admin, `get_object` and `list_objects` show only the algorithm and a masked summary.
 
@@ -317,6 +384,8 @@ DJANGO_MCP_ADMIN = {
 | `EXCLUDE_TOOLS` | `[]` | Tools never exposed, by name or by kind (`create`, `update`, `bulk_edit`, `list`, `get`, `action`) |
 | `TOOL_MODE` | `"auto"` | `per_model`, `generic` or `auto` (see [Tool modes](#tool-modes)) |
 | `MAX_TOOLS_LIST_BYTES` | `300000` | In `auto` mode, largest `tools/list` payload before falling back to `generic` |
+| `OUTPUT_SCHEMA` | `"none"` | `none`, `compact` or `full` (see [Size of `tools/list`](#size-of-toolslist)) |
+| `TOOLS_LIST_PAGE_SIZE` | `None` | Tools per `tools/list` page; `None` returns them all in one response |
 | `REVOKE_TOKENS_ON_PASSWORD_CHANGE` | `True` | Revoke a user's tokens when their password is changed or disabled |
 
 ## Protocol support

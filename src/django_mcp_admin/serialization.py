@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import decimal
+import json
 import uuid
 from collections.abc import Iterable
 from typing import Any
@@ -119,3 +120,8 @@ def form_initial_to_data(value: Any) -> Any:
         return [item.pk if isinstance(item, models.Model) else item for item in value]
 
     return value
+
+
+def dump_json(value: Any) -> str:
+    """Serialize JSON without insignificant whitespace or ASCII escapes."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)

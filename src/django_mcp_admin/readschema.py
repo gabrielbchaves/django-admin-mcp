@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from django.contrib.contenttypes.fields import GenericForeignKey
@@ -165,7 +166,7 @@ def model_field_read_schema(field: models.Field[Any, Any], *, password: bool = F
 def model_metadata(model: type[models.Model]) -> dict[str, Any]:
     """Describe the documentation and constraints declared on a model."""
     opts = model._meta
-    doc = (model.__doc__ or "").strip()
+    doc = inspect.cleandoc(model.__doc__ or "")
     if doc.startswith(f"{model.__name__}("):
         doc = ""
 
@@ -220,10 +221,68 @@ def _compact(node: Any) -> Any:
     return {key: _compact(value) for key, value in node.items()}
 
 
-def compact_refs(schema: dict[str, Any]) -> dict[str, Any]:
+TERSE_REF_DEF: dict[str, Any] = {
+    "type": "object",
+    "description": "Reference to an object: its primary key, string representation and model label.",
+    "properties": {
+        "pk": {"type": ["string", "integer"]},
+        "str": {"type": "string"},
+        "model": {"type": "string"},
+    },
+    "required": ["pk", "str", "model"],
+}
+
+
+def compact_refs(schema: dict[str, Any], *, terse: bool = False) -> dict[str, Any]:
     """Replace inline ``{pk, str, model}`` reference schemas with a shared ``$defs`` entry."""
     result: dict[str, Any] = _compact(schema)
     if '"#/$defs/ref"' in str(result).replace("'", '"'):
-        result["$defs"] = {**result.get("$defs", {}), "ref": REF_DEF}
+        result["$defs"] = {**result.get("$defs", {}), "ref": TERSE_REF_DEF if terse else REF_DEF}
 
     return result
+
+
+def _digest_type(schema: dict[str, Any]) -> str:
+    items = schema.get("items")
+    if isinstance(items, dict):
+        return f"list of {_digest_type(items)}"
+
+    if schema.get("x-related-model"):
+        return f"{{pk, str, model}} of `{schema['x-related-model']}`"
+
+    if "x-generic-relation" in schema:
+        return "{model, pk, str} of any model"
+
+    choices = [option for option in schema.get("oneOf", ()) if "const" in option]
+    if choices:
+        return " | ".join(f"{option['const']!r} ({option['title']})" for option in choices)
+
+    types = schema.get("type", "any")
+    names = [name for name in ([types] if isinstance(types, str) else types) if name != "null"]
+    return str(schema.get("format") or "/".join(names) or "any")
+
+
+def _digest_nullable(schema: dict[str, Any]) -> bool:
+    types = schema.get("type", ())
+    branches = [*schema.get("oneOf", ()), *schema.get("anyOf", ())]
+    return "null" in types or any(branch.get("type") == "null" for branch in branches)
+
+
+def schema_digest(properties: dict[str, Any]) -> str:
+    """Summarise read schemas in one line of text: label, type, choices, relation target and help text."""
+    parts = []
+    for name, schema in properties.items():
+        title = str(schema.get("title", ""))
+        label = f" “{title}”" if title and title.casefold() != name.replace("_", " ").casefold() else ""
+        kind = _digest_type(schema) + (" or null" if _digest_nullable(schema) else "")
+        notes = []
+        description = str(schema.get("description", ""))
+        if description and not description.startswith("Reference to a `"):
+            notes.append(description.rstrip("."))
+
+        if schema.get("x-readonly-reason"):
+            notes.append(f"read-only: {schema['x-readonly-reason'].rstrip('.')}")
+
+        parts.append(f"`{name}`{label} ({kind}{''.join(f'; {note}' for note in notes)})")
+
+    return ", ".join(parts)

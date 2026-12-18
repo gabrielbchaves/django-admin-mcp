@@ -7,6 +7,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from django.contrib.admin.exceptions import DisallowedModelAdminLookup
+from django.contrib.admin.filters import (
+    AllValuesFieldListFilter,
+    BooleanFieldListFilter,
+    ChoicesFieldListFilter,
+    DateFieldListFilter,
+    EmptyFieldListFilter,
+    FieldListFilter,
+    RelatedFieldListFilter,
+    SimpleListFilter,
+)
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION, LogEntry
 from django.contrib.admin.options import IncorrectLookupParameters
@@ -24,6 +34,7 @@ from django.contrib.messages.storage.base import Message
 from django.core.exceptions import (
     BadRequest,
     FieldDoesNotExist,
+    ImproperlyConfigured,
     ObjectDoesNotExist,
     PermissionDenied,
     SuspiciousOperation,
@@ -51,16 +62,26 @@ from .formdata import (
     prepopulate,
     unwrap_widget,
 )
+from .publication import publish_schema
 from .readschema import (
     compact_refs,
     generic_fks,
     generic_ref_schema,
     model_field_read_schema,
     model_metadata,
+    schema_digest,
 )
 from .responses import ResponseTooLargeError, describe_response
-from .schema import editable_fields, form_schema, pk_schema
-from .serialization import field_value, generic_ref, is_password_field, password_summary, ref, to_json
+from .schema import editable_fields, form_schema, model_field_schema, omit_instead_of_null, pk_schema
+from .serialization import (
+    dump_json,
+    field_value,
+    generic_ref,
+    is_password_field,
+    password_summary,
+    ref,
+    to_json,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -74,6 +95,7 @@ HISTORY_LIMIT = 50
 AUTOCOMPLETE_PAGE_SIZE = 20
 RESERVED_PARAMS = {"p", "o", "q", "e", "_to_field", "_popup", "_changelist_filters", "all"}
 MCP_DENIED = "This operation is not available through MCP for this model."
+DOCUMENTED_FIRST = ("list", "get", "create", "update", "bulk_edit")
 PER_MODEL_REPLACED = {"describe_model", "list_objects", "get_object", "run_action"}
 SEARCH_LOOKUPS = {"^": "istartswith", "=": "iexact", "@": "search"}
 UNAVAILABLE_REASONS = {
@@ -92,7 +114,24 @@ UNAVAILABLE_REASONS = {
     "update": "Needs change permission.",
     "bulk_edit": "Needs change permission and `list_editable` columns.",
 }
+FILTER_VALUE_TYPES = ["string", "integer", "number", "boolean"]
+DATE_FORMATS = {"DateTimeField": "date-time", "DateField": "date"}
+IS_NULL_SCHEMA: dict[str, Any] = {
+    "enum": ["True", "False"],
+    "description": "`True` keeps the objects without a value, `False` those with one.",
+}
+STATIC_FILTERS = (BooleanFieldListFilter, ChoicesFieldListFilter, EmptyFieldListFilter, SimpleListFilter)
 DISABLED_REASON = "Disabled by the `DJANGO_MCP_ADMIN` settings or the ModelAdmin `mcp_has_permission` hook."
+
+
+def static_choices(spec: Any) -> bool:
+    """Tell whether the choices of a list filter are fixed rather than read from the current data.
+
+    Choice, boolean and empty-value filters and ``SimpleListFilter`` lookups are fixed; date, related and
+    all-values filters are not. A filter class says otherwise with a ``mcp_static_choices`` attribute.
+    """
+    declared = getattr(spec, "mcp_static_choices", None)
+    return isinstance(spec, STATIC_FILTERS) if declared is None else bool(declared)
 
 
 def action_description(entry: Any, opts: Any) -> str:
@@ -165,10 +204,13 @@ class Tool:
     destructive: bool = False
     bound: dict[str, Any] = field(default_factory=dict)
     kind: str = ""
+    doc: str = ""
+    doc_summary: str = ""
+    returns: str = ""
 
-    def definition(self) -> dict[str, Any]:
+    def definition(self, *, output_schema: bool = True) -> dict[str, Any]:
         """Return the ``tools/list`` entry."""
-        return {
+        definition = {
             "name": self.name,
             "title": self.title,
             "description": self.description,
@@ -182,10 +224,19 @@ class Tool:
                 "openWorldHint": False,
             },
         }
+        if not output_schema:
+            del definition["outputSchema"]
+            definition["description"] = f"{self.description}{self.returns}"
+
+        return definition
 
 
 def _input(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
-    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+    schema: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+
+    return {**schema, "additionalProperties": False}
 
 
 def _has_models(tool: Tool) -> bool:
@@ -330,7 +381,7 @@ class AdminTools:
         if with_schemas and self._per_model is None and get_setting("TOOL_MODE") == "auto":
             self._per_model = True
             candidate = self._build_tools(with_schemas=True)
-            size = len(json.dumps([tool.definition() for tool in candidate.values()]))
+            size = len(dump_json(self._definitions(candidate)))
             if size <= int(get_setting("MAX_TOOLS_LIST_BYTES")):
                 self._tools = candidate
                 return candidate
@@ -352,10 +403,46 @@ class AdminTools:
             for label, model_admin in self.model_admins.items():
                 tools.extend(self._read_tools(label, model_admin, with_schemas=with_schemas))
 
-            tools = [tool for tool in tools if tool.name not in PER_MODEL_REPLACED]
+            replaced = PER_MODEL_REPLACED - (
+                {"describe_model"} if self.output_mode == outputs.NONE else set()
+            )
+            tools = [tool for tool in tools if tool.name not in replaced]
 
         excluded = {str(name) for name in get_setting("EXCLUDE_TOOLS")}
-        return {tool.name: tool for tool in tools if tool.name not in excluded and tool.kind not in excluded}
+        available = [tool for tool in tools if tool.name not in excluded and tool.kind not in excluded]
+        documented: dict[str, Tool] = {}
+        summarised = [tool for tool in available if tool.doc and tool.doc != tool.doc_summary]
+        for tool in sorted(summarised, key=lambda tool: DOCUMENTED_FIRST.index(tool.kind)):
+            first = documented.setdefault(tool.bound["label"], tool)
+            if first is not tool:
+                tool.description = tool.description.replace(
+                    tool.doc, f"{tool.doc_summary} More about the model in `{first.name}`."
+                )
+
+        return {tool.name: tool for tool in available}
+
+    @property
+    def output_mode(self) -> str:
+        """How output schemas are published: ``full``, ``compact`` or ``none``."""
+        mode = str(get_setting("OUTPUT_SCHEMA"))
+        if mode not in outputs.MODES:
+            msg = f"DJANGO_MCP_ADMIN['OUTPUT_SCHEMA'] must be one of {', '.join(outputs.MODES)}."
+            raise ImproperlyConfigured(msg)
+
+        return mode
+
+    def _output(self, name: str) -> dict[str, Any]:
+        return outputs.repeated(name, self.output_mode)
+
+    def _definitions(self, tools: dict[str, Tool]) -> list[dict[str, Any]]:
+        with_output = self.output_mode != outputs.NONE
+        definitions = [tool.definition(output_schema=with_output) for tool in tools.values()]
+        for definition in definitions:
+            for key in ("inputSchema", "outputSchema"):
+                if key in definition:
+                    definition[key] = publish_schema(definition[key])
+
+        return definitions
 
     @property
     def per_model(self) -> bool:
@@ -372,7 +459,7 @@ class AdminTools:
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Return the MCP tool definitions available to the user."""
-        return [tool.definition() for tool in self.tools().values()]
+        return self._definitions(self.tools())
 
     @sensitive_variables()
     def call(self, name: str, arguments: dict[str, Any]) -> Any:
@@ -415,12 +502,12 @@ class AdminTools:
         schema = copy.deepcopy(base)
         schema["allOf"] = [
             {
-                "if": {"properties": {"model": {"const": label}}, "required": ["model"]},
+                "if": {"type": "object", "properties": {"model": {"const": label}}, "required": ["model"]},
                 "then": then(self.model_admins[label]),
             }
             for label in labels
         ]
-        return compact_refs(schema)
+        return compact_refs(schema, terse=self.output_mode != outputs.FULL)
 
     def _generic_tools(self, *, with_schemas: bool = True) -> list[Tool | None]:
         def can_view(model_admin: ModelAdmin[Any]) -> bool:
@@ -497,9 +584,12 @@ class AdminTools:
                         outputs.LIST_OBJECTS,
                         listable,
                         lambda ma: {
+                            "type": "object",
                             "properties": {
                                 "results": {
+                                    "type": "array",
                                     "items": {
+                                        "type": "object",
                                         "properties": {
                                             "fields": {
                                                 "type": "object",
@@ -507,10 +597,10 @@ class AdminTools:
                                                     c["name"]: c["schema"] for c in self._columns(ma)
                                                 },
                                             }
-                                        }
-                                    }
+                                        },
+                                    },
                                 }
-                            }
+                            },
                         },
                     )
                     if with_schemas
@@ -526,7 +616,7 @@ class AdminTools:
                     output_schema=self._per_model_output(
                         outputs.GET_OBJECT,
                         gettable,
-                        lambda ma: {"properties": {"fields": self._model_read_schema(ma)}},
+                        lambda ma: {"type": "object", "properties": {"fields": self._model_read_schema(ma)}},
                     )
                     if with_schemas
                     else outputs.GET_OBJECT,
@@ -646,9 +736,12 @@ class AdminTools:
         empty: dict[str, Any] = {"type": "object", "properties": {}}
         context = ""
         writes = ""
+        doc: dict[str, Any] = {}
         if with_schemas:
-            context = " " + self._model_context(model_admin)
+            context = self._model_context(model_admin)
             writes = context + self._readonly_context(model_admin)
+            full, summary = self._model_doc(model_admin)
+            doc = {"doc": full, "doc_summary": summary}
 
         if self._can_add(model_admin) and self._mcp_allowed(model_admin, "create"):
             tools.append(
@@ -658,11 +751,12 @@ class AdminTools:
                     description=f"Create a {name} (`{label}`) through the admin add form and its inlines, "
                     f"with the same validation, hooks and history.{writes}",
                     input_schema=self._create_schema(model_admin) if with_schemas else empty,
-                    output_schema=outputs.SAVE_RESULT,
+                    output_schema=self._output("save"),
                     handler=self.tool_create,
                     read_only=False,
                     bound={"label": label},
                     kind="create",
+                    **doc,
                 )
             )
 
@@ -672,14 +766,15 @@ class AdminTools:
                     name=f"update_{tool_label(label)}",
                     title=f"Update {name}",
                     description=f"Update a {name} (`{label}`) through the admin change form. Only the given "
-                    "fields change; inline rows with `pk` are changed (or deleted with `DELETE: true`), rows "
-                    f"without `pk` are added.{writes}",
+                    "fields change and `null` clears an optional one; inline rows with `pk` are changed (or "
+                    f"deleted with `DELETE: true`), rows without `pk` are added.{writes}",
                     input_schema=self._update_schema(model_admin) if with_schemas else empty,
-                    output_schema=outputs.SAVE_RESULT,
+                    output_schema=self._output("save"),
                     handler=self.tool_update,
                     read_only=False,
                     bound={"label": label},
                     kind="update",
+                    **doc,
                 )
             )
 
@@ -692,14 +787,16 @@ class AdminTools:
                 Tool(
                     name=f"bulk_edit_{tool_label(label)}",
                     title=f"Bulk edit {model_admin.opts.verbose_name_plural}",
-                    description=f"Edit the `list_editable` columns of several {name} objects at once, "
-                    f"like saving the admin change list.{context}",
+                    description=f"Edit the `list_editable` columns of several {name} objects (`{label}`) at "
+                    "once, like saving the admin change list. Only the given columns change and `null` "
+                    f"clears an optional one.{context}",
                     input_schema=self._bulk_schema(model_admin) if with_schemas else empty,
-                    output_schema=outputs.BULK_EDIT,
+                    output_schema=self._output("bulk_edit"),
                     handler=self.tool_bulk_edit,
                     read_only=False,
                     bound={"label": label},
                     kind="bulk_edit",
+                    **doc,
                 )
             )
 
@@ -809,8 +906,12 @@ class AdminTools:
         return schema
 
     def _create_schema(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
-        properties: dict[str, Any] = {"data": self._data_schema(model_admin, None, change=False)}
-        inlines = self._inline_schemas(model_admin, None)
+        data = omit_instead_of_null(self._data_schema(model_admin, None, change=False))
+        properties: dict[str, Any] = {"data": data}
+        inlines = {
+            prefix: {**schema, "items": omit_instead_of_null(schema["items"])}
+            for prefix, schema in self._inline_schemas(model_admin, None).items()
+        }
         if inlines:
             properties["inlines"] = {"type": "object", "properties": inlines, "additionalProperties": False}
 
@@ -1115,28 +1216,31 @@ class AdminTools:
             for name, entry in model_admin.get_actions(self.request).items()
         ]
 
-    def _filters(self, model_admin: ModelAdmin[Any], changelist: Any) -> list[dict[str, Any]]:
-        filters = []
-        for spec in changelist.filter_specs:
-            choices = []
-            for choice in list(spec.choices(changelist))[:MAX_FILTER_CHOICES]:
-                query = QueryDict(choice["query_string"].lstrip("?"))
-                choices.append(
-                    {
-                        "display": to_json(choice["display"]),
-                        "filters": {key: query[key] for key in query if key not in RESERVED_PARAMS},
-                    }
-                )
-
-            filters.append(
+    def _filter_choices(self, changelist: Any, spec: Any) -> list[dict[str, Any]]:
+        choices = []
+        for choice in list(spec.choices(changelist))[:MAX_FILTER_CHOICES]:
+            query = QueryDict(choice["query_string"].lstrip("?"))
+            choices.append(
                 {
-                    "title": to_json(spec.title),
-                    "parameters": [str(param) for param in spec.expected_parameters()],
-                    "choices": self._label_content_types(model_admin, spec, choices),
+                    "display": to_json(choice["display"]),
+                    "filters": {key: query[key] for key in query if key not in RESERVED_PARAMS},
                 }
             )
 
-        return filters
+        return choices
+
+    def _filters(self, model_admin: ModelAdmin[Any], changelist: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "title": to_json(spec.title),
+                "parameters": [str(param) for param in spec.expected_parameters()],
+                "choices": self._label_content_types(
+                    model_admin, spec, self._filter_choices(changelist, spec)
+                ),
+                "static": static_choices(spec),
+            }
+            for spec in changelist.filter_specs
+        ]
 
     def _describe_extra(self, model_admin: ModelAdmin[Any], label: str, result: dict[str, Any]) -> Any:
         metadata = model_metadata(model_admin.model)
@@ -1890,24 +1994,49 @@ class AdminTools:
             "messages": self.messages.as_json(),
         }
 
-    def _model_context(self, model_admin: ModelAdmin[Any]) -> str:
-        opts = model_admin.opts
-        metadata = model_metadata(model_admin.model)
-        parts = [f"{opts.verbose_name} / {opts.verbose_name_plural} (`{opts.label_lower}`)."]
-        if metadata["description"]:
-            parts.append(metadata["description"].rstrip(".") + ".")
+    def _model_doc(self, model_admin: ModelAdmin[Any]) -> tuple[str, str]:
+        doc = model_metadata(model_admin.model)["description"]
+        if not doc:
+            return "", ""
 
-        ordering = [str(item) for item in (model_admin.get_ordering(self.request) or ())] or metadata[
-            "ordering"
-        ]
-        if ordering:
-            parts.append(f"Default ordering: {', '.join(ordering)}.")
+        full = " ".join(doc.split()).rstrip(".") + "."
+        summary = " ".join(doc.split("\n\n", 1)[0].split()).rstrip(".") + "."
+        return full, summary
+
+    def _model_context(self, model_admin: ModelAdmin[Any], *, ordering: bool = False) -> str:
+        metadata = model_metadata(model_admin.model)
+        parts = [self._model_doc(model_admin)[0]]
+        order = [str(item) for item in (model_admin.get_ordering(self.request) or ())] or metadata["ordering"]
+        if ordering and order:
+            parts.append(f"Default ordering: {', '.join(order)}.")
 
         if metadata["unique_together"]:
             unique = "; ".join(", ".join(fields) for fields in metadata["unique_together"])
             parts.append(f"Unique: {unique}.")
 
-        return " ".join(parts)
+        return "".join(f" {part}" for part in parts if part)
+
+    def _returns(self, model_admin: ModelAdmin[Any], kind: str) -> str:
+        if self.output_mode != outputs.NONE:
+            return ""
+
+        if kind == "list":
+            columns = {column["name"]: column["schema"] for column in self._columns(model_admin)}
+            return (
+                f" Returns a page of `results`, each with `pk`, `str` and `fields`: {schema_digest(columns)}."
+            )
+
+        fields = schema_digest(self._model_read_schema(model_admin)["properties"])
+        inlines = ""
+        for prefix, schema in self._inline_read_schemas(model_admin).items():
+            inline = schema["properties"]
+            rows = schema_digest(inline["rows"]["items"]["properties"]["fields"]["properties"])
+            inlines += (
+                f" Inline `{prefix}` rows of `{inline['model']['const']}`, each with `pk`, `str` and "
+                f"`fields`: {rows}."
+            )
+
+        return f" Returns `pk`, `str`, `inlines` and `fields`: {fields}.{inlines}"
 
     def _readonly_context(self, model_admin: ModelAdmin[Any]) -> str:
         properties = self._model_read_schema(model_admin)["properties"]
@@ -1918,25 +2047,100 @@ class AdminTools:
         ]
         return f" Read-only: {'; '.join(readonly)}." if readonly else ""
 
-    def _filter_properties(self, model_admin: ModelAdmin[Any], changelist: Any) -> dict[str, Any]:
-        properties: dict[str, Any] = {}
-        for spec in self._filters(model_admin, changelist):
-            for param in spec["parameters"]:
+    def _related_filter_schema(self, model: type[models.Model]) -> dict[str, Any]:
+        label = model._meta.label_lower
+        schema: dict[str, Any] = {
+            **pk_schema(model),
+            "x-related-model": label,
+            "description": f"Primary key of a `{label}` ({model._meta.verbose_name}).",
+        }
+        if model is ContentType:
+            visible = {
+                ContentType.objects.get_for_model(model_admin.model, for_concrete_model=False).pk: name
+                for name, model_admin in self.model_admins.items()
+            }
+            listed = ", ".join(f"{pk} = `{name}`" for pk, name in sorted(visible.items()))
+            schema["description"] += f" Models you can access: {listed}."
+        elif label in self.model_admins and self.model_admins[label].has_view_or_change_permission(
+            self.request
+        ):
+            finder = f"`list_{tool_label(label)}`" if self.per_model else f"`list_objects` on `{label}`"
+            schema["description"] += f" Find values with {finder} or the `autocomplete` tool."
+        else:
+            schema["description"] += " Find values with the `autocomplete` tool."
+
+        return schema
+
+    def _filter_schemas(self, changelist: Any, spec: Any) -> dict[str, dict[str, Any]]:
+        parameters = [str(param) for param in spec.expected_parameters()]
+        field_obj = getattr(spec, "field", None)
+        if static_choices(spec):
+            schemas: dict[str, dict[str, Any]] = {}
+            choices = self._filter_choices(changelist, spec) if spec.has_output() else []
+            for param in parameters:
                 options: dict[str, str] = {}
-                for choice in spec["choices"]:
+                for choice in choices:
                     if param in choice["filters"]:
                         options.setdefault(choice["filters"][param], str(choice["display"]))
 
-                schema: dict[str, Any] = {
-                    "title": spec["title"],
-                    "description": f"Filter “{spec['title']}” (`{param}`).",
-                }
                 if options:
-                    schema["oneOf"] = [{"const": value, "title": text} for value, text in options.items()]
+                    schemas[param] = {
+                        "oneOf": [{"const": value, "title": text} for value, text in options.items()]
+                    }
+                elif param == getattr(spec, "lookup_kwarg_isnull", None):
+                    schemas[param] = dict(IS_NULL_SCHEMA)
                 else:
-                    schema["type"] = ["string", "integer", "number", "boolean"]
+                    schemas[param] = {"type": "string"}
 
-                properties[param] = schema
+            return schemas
+
+        if isinstance(spec, DateFieldListFilter):
+            kind = DATE_FORMATS.get(type(field_obj).__name__, "date")
+            bounds = {
+                spec.lookup_kwarg_since: f"Keeps objects on or after this {kind} (inclusive bound).",
+                spec.lookup_kwarg_until: f"Keeps objects before this {kind} (exclusive bound).",
+            }
+            return {
+                param: {"type": "string", "format": kind, "description": bounds[param]}
+                if param in bounds
+                else dict(IS_NULL_SCHEMA)
+                for param in parameters
+            }
+
+        is_null = getattr(spec, "lookup_kwarg_isnull", None)
+        related = (
+            getattr(field_obj, "related_model", None) if isinstance(spec, RelatedFieldListFilter) else None
+        )
+        if related is not None:
+            value = self._related_filter_schema(related)
+        elif isinstance(spec, AllValuesFieldListFilter) and isinstance(field_obj, models.Field):
+            value = {**model_field_schema(field_obj), "description": "Any value of the field."}
+        else:
+            value = {"type": "string"}
+
+        return {param: dict(IS_NULL_SCHEMA) if param == is_null else dict(value) for param in parameters}
+
+    def _declared_filter_specs(self, model_admin: ModelAdmin[Any], changelist: Any) -> list[Any]:
+        request = self._sub_request("GET")
+        model = model_admin.model
+        specs = []
+        for item in changelist.list_filter:
+            if callable(item):
+                specs.append(item(request, {}, model, model_admin))
+                continue
+
+            path, filter_class = item if isinstance(item, list | tuple) else (item, FieldListFilter.create)
+            field_obj = path if isinstance(path, models.Field) else get_fields_from_path(model, path)[-1]
+            field_path = field_obj.name if isinstance(path, models.Field) else path
+            specs.append(filter_class(field_obj, request, {}, model, model_admin, field_path=field_path))
+
+        return specs
+
+    def _filter_properties(self, model_admin: ModelAdmin[Any], changelist: Any) -> dict[str, Any]:
+        properties: dict[str, Any] = {}
+        for spec in self._declared_filter_specs(model_admin, changelist):
+            for param, schema in self._filter_schemas(changelist, spec).items():
+                properties[param] = {"title": to_json(spec.title), **schema}
 
         date_hierarchy = model_admin.date_hierarchy
         if date_hierarchy:
@@ -1967,24 +2171,23 @@ class AdminTools:
                 "type": "object",
                 "description": "Change list filters (`list_filter` and date hierarchy).",
                 "properties": filters,
-                "additionalProperties": {"type": ["string", "integer", "number", "boolean"]},
+                "additionalProperties": {"type": FILTER_VALUE_TYPES},
             }
 
         sortable = self._sortable_columns(changelist)
         if sortable:
-            options = []
-            for name in sortable:
-                label = columns.get(name, {}).get("label", name)
-                options += [
-                    {"const": name, "title": f"{label} (ascending)"},
-                    {"const": f"-{name}", "title": f"{label} (descending)"},
-                ]
-
+            labels = {name: str(columns.get(name, {}).get("label", name)) for name in sortable}
+            labelled = [
+                f"{name} ({label})"
+                for name, label in labels.items()
+                if label.casefold() != name.replace("_", " ").casefold()
+            ]
             properties["ordering"] = {
                 "type": "array",
-                "items": {"oneOf": options},
+                "items": {"enum": [value for name in sortable for value in (name, f"-{name}")]},
                 "uniqueItems": True,
-                "description": "Columns to sort by, in priority order.",
+                "description": "Columns to sort by, in priority order; prefix `-` for descending."
+                + (f" Column labels: {', '.join(labelled)}." if labelled else ""),
             }
 
         max_size = int(get_setting("MAX_PAGE_SIZE"))
@@ -1999,14 +2202,14 @@ class AdminTools:
 
     def _list_output(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
         columns = self._columns(model_admin)
-        schema = copy.deepcopy(outputs.LIST_OBJECTS)
+        schema = self._output("list")
         row = schema["properties"]["results"]["items"]
         row["properties"]["fields"] = {
             **row["properties"]["fields"],
             "properties": {column["name"]: column["schema"] for column in columns},
             "required": [column["name"] for column in columns],
         }
-        return compact_refs(schema)
+        return compact_refs(schema, terse=self.output_mode != outputs.FULL)
 
     def _inline_read_schemas(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
         placeholder = self._placeholder(model_admin)
@@ -2021,7 +2224,7 @@ class AdminTools:
                 for name in flatten_fieldsets(info.inline.get_fieldsets(self.request, placeholder))
                 if name not in skip
             ]
-            row = copy.deepcopy(outputs.ROW)
+            row = self._output("row")
             row["properties"]["fields"] = {
                 **row["properties"]["fields"],
                 **self._read_schema(info.inline, names, placeholder),
@@ -2041,28 +2244,32 @@ class AdminTools:
         return result
 
     def _get_output(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
-        schema = copy.deepcopy(outputs.GET_OBJECT)
+        schema = self._output("get")
         schema["properties"]["fields"] = {
             **schema["properties"]["fields"],
             **self._model_read_schema(model_admin),
         }
         inlines = self._inline_read_schemas(model_admin)
+        if self.output_mode != outputs.FULL:
+            schema["properties"]["inlines"] = {"type": "object"}
+
         if inlines:
             schema["properties"]["inlines"] = {
                 **schema["properties"]["inlines"],
                 "properties": inlines,
             }
 
-        return compact_refs(schema)
+        return compact_refs(schema, terse=self.output_mode != outputs.FULL)
 
     def _action_input(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
+        actions = self._actions(model_admin)
         return _input(
             {
                 "action": {
                     "description": "Admin action to run.",
+                    "enum": [action["name"] for action in actions],
                     "oneOf": [
-                        {"const": action["name"], "title": action["description"]}
-                        for action in self._actions(model_admin)
+                        {"const": action["name"], "title": action["description"]} for action in actions
                     ],
                 },
                 "pks": {
@@ -2091,21 +2298,31 @@ class AdminTools:
 
         empty: dict[str, Any] = {"type": "object", "properties": {}}
         opts = model_admin.opts
-        context = self._model_context(model_admin) if with_schemas else ""
+        context = ""
+        listing = ""
+        doc: dict[str, Any] = {}
+        if with_schemas:
+            context = self._model_context(model_admin)
+            listing = self._model_context(model_admin, ordering=True)
+            full, summary = self._model_doc(model_admin)
+            doc = {"doc": full, "doc_summary": summary}
+
         tools = []
         if self._mcp_allowed(model_admin, "list_objects"):
             tools.append(
                 Tool(
                     name=f"list_{tool_label(label)}",
                     title=f"List {opts.verbose_name_plural}",
-                    description=f"List {opts.verbose_name_plural} like the admin change list (search, "
-                    f"filters, ordering, pagination). {context}",
+                    description=f"List {opts.verbose_name_plural} (`{label}`) like the admin change list "
+                    f"(search, filters, ordering, pagination).{listing}",
                     input_schema=self._list_input(model_admin) if with_schemas else empty,
                     output_schema=self._list_output(model_admin) if with_schemas else outputs.LIST_OBJECTS,
                     handler=self.tool_list_model,
                     read_only=True,
                     bound={"label": label},
                     kind="list",
+                    returns=self._returns(model_admin, "list") if with_schemas else "",
+                    **doc,
                 )
             )
 
@@ -2114,8 +2331,8 @@ class AdminTools:
                 Tool(
                     name=f"get_{tool_label(label)}",
                     title=f"Get {opts.verbose_name}",
-                    description=f"Get one {opts.verbose_name} with the fields of its admin change form and "
-                    f"its inline rows. {context}",
+                    description=f"Get one {opts.verbose_name} (`{label}`) with the fields of its admin "
+                    f"change form and its inline rows.{context}",
                     input_schema=_input(
                         {"pk": {**pk_schema(model_admin.model), "description": "Primary key of the object."}},
                         ["pk"],
@@ -2125,6 +2342,8 @@ class AdminTools:
                     read_only=True,
                     bound={"label": label},
                     kind="get",
+                    returns=self._returns(model_admin, "get") if with_schemas else "",
+                    **doc,
                 )
             )
 
@@ -2138,7 +2357,7 @@ class AdminTools:
                     "`confirm: true`. "
                     "Actions that return a file return it base64-encoded.",
                     input_schema=self._action_input(model_admin) if with_schemas else empty,
-                    output_schema=outputs.ACTION_RESULT,
+                    output_schema=self._output("action"),
                     handler=self.tool_run_model_action,
                     read_only=False,
                     destructive=True,

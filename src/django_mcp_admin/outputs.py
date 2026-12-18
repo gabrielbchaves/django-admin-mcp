@@ -1,3 +1,4 @@
+import copy
 from typing import Any
 
 
@@ -147,7 +148,11 @@ DESCRIBE_MODEL = obj(
                                     }
                                 ),
                             },
-                            "Available choices (at most 50).",
+                            "Available choices right now (at most 50).",
+                        ),
+                        "static": d(
+                            BOOL,
+                            "Whether the choices are fixed; otherwise they are read from the current data.",
                         ),
                     }
                 ),
@@ -384,3 +389,83 @@ CHANGE_PASSWORD = obj(
         "messages": MESSAGES,
     }
 )
+
+FULL = "full"
+COMPACT = "compact"
+NONE = "none"
+MODES = (FULL, COMPACT, NONE)
+
+MESSAGES_SUMMARY = "`messages`: what the admin emitted (`message_user`), with the `level` of each."
+REPEATED: dict[str, tuple[dict[str, Any], str]] = {
+    "save": (
+        SAVE_RESULT,
+        (
+            "The saved object (`model`, `pk`, `str`). `created`: whether it is new; `changed_fields`: form "
+            f"fields that changed; `change_message`: the admin history entry. {MESSAGES_SUMMARY}"
+        ),
+    ),
+    "bulk_edit": (
+        BULK_EDIT,
+        f"`changed`: primary keys of the `model` objects that changed. {MESSAGES_SUMMARY}",
+    ),
+    "list": (
+        LIST_OBJECTS,
+        (
+            "A change list page of `model`. `results`: the objects of `page` (from 1, of `num_pages`, "
+            "`page_size` each) with `fields` keyed by column. `count` matches the search and filters; "
+            "`total_count` ignores them, null when the ModelAdmin disables `show_full_result_count`. "
+            "`columns`: header `label`, source model `field` (null if computed), `boolean` icon and "
+            "`sortable` flag of each column."
+        ),
+    ),
+    "get": (
+        GET_OBJECT,
+        (
+            "One object (`model`, `pk`, `str`). `fields`: the change form values; `readonly_fields`: those "
+            "you cannot change; `permissions`: yours on it; `view_on_site`: its site URL, if any; "
+            "`inlines`: rows keyed by formset prefix."
+        ),
+    ),
+    "action": (
+        ACTION_RESULT,
+        (
+            "Outcome of `action` on `model`. `status`: `done`, `redirect` (done, see `redirect`), `page` (an "
+            "intermediate `page` to confirm, sending its `form_fields` back as `form_data`) or `file` (the "
+            f"`file`, base64-encoded). {MESSAGES_SUMMARY}"
+        ),
+    ),
+    "row": (ROW, ""),
+}
+SCHEMA_MAPS = ("properties", "$defs", "patternProperties")
+
+
+def without_descriptions(node: Any) -> Any:
+    """Return a schema without its ``description`` annotations, keeping the structure."""
+    if isinstance(node, list):
+        return [without_descriptions(item) for item in node]
+
+    if not isinstance(node, dict):
+        return node
+
+    result: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in SCHEMA_MAPS and isinstance(value, dict):
+            result[key] = {name: without_descriptions(schema) for name, schema in value.items()}
+        elif key != "description":
+            result[key] = without_descriptions(value)
+
+    return result
+
+
+def repeated(name: str, mode: str) -> dict[str, Any]:
+    """Return a copy of an output schema that many tools repeat, documented as the mode asks.
+
+    ``full`` describes every property; ``compact`` keeps the structure and describes the properties once,
+    in the description of the schema.
+    """
+    schema, summary = REPEATED[name]
+    if mode == FULL:
+        return copy.deepcopy(schema)
+
+    compact: dict[str, Any] = without_descriptions(schema)
+    return {"description": summary, **compact} if summary else compact

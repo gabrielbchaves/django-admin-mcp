@@ -9,11 +9,43 @@ from django.template.response import TemplateResponse
 from .models import AuditEvent, Author, Book, Chapter, Gadget, Note, Review, Tag
 
 EXPENSIVE_PRICE = 100
+GOOD_RATING = 4
+
+
+class InitialFilter(admin.SimpleListFilter):
+    title = "initial"
+    parameter_name = "initial"
+    mcp_static_choices = False
+
+    def lookups(self, request: HttpRequest, model_admin: Any) -> list[tuple[str, str]]:
+        names = model_admin.get_queryset(request).values_list("name", flat=True)
+        return [(letter, letter) for letter in sorted({name[:1].upper() for name in names if name})]
+
+    def queryset(self, request: HttpRequest, queryset: QuerySet[Author]) -> QuerySet[Author]:
+        return queryset.filter(name__istartswith=self.value()) if self.value() else queryset
+
+
+class RatingBandFilter(admin.SimpleListFilter):
+    title = "rating band"
+    parameter_name = "band"
+
+    def lookups(self, request: HttpRequest, model_admin: Any) -> list[tuple[str, str]]:
+        return [("high", "4 or more"), ("low", "3 or less")]
+
+    def queryset(self, request: HttpRequest, queryset: QuerySet[Review]) -> QuerySet[Review]:
+        if self.value() == "high":
+            return queryset.filter(rating__gte=GOOD_RATING)
+
+        if self.value() == "low":
+            return queryset.filter(rating__lt=GOOD_RATING)
+
+        return queryset
 
 
 @admin.register(Author)
 class AuthorAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
     list_display = ("name", "email")
+    list_filter = (InitialFilter,)
     search_fields = ("name",)
     ordering = ("name",)
 
@@ -92,6 +124,7 @@ class BookAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
 @admin.register(Review)
 class ReviewAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
     list_display = ("book", "rating")
+    list_filter = (("rating", admin.AllValuesFieldListFilter), RatingBandFilter)
     raw_id_fields = ("book",)
 
 

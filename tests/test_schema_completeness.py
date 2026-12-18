@@ -6,6 +6,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.test import Client
 from library.models import AuditEvent, Note
 
+from django_mcp_admin.conf import DEFAULTS
+
 from .conftest import McpCall, tool_definitions
 from .test_tools import login
 
@@ -72,13 +74,14 @@ def test_output_schema_is_per_model(super_client: Client) -> None:
     branches = tools["get_object"]["outputSchema"]["allOf"]
     book = next(b for b in branches if b["if"]["properties"]["model"]["const"] == "library.book")
     fields = book["then"]["properties"]["fields"]["properties"]
-    assert fields["author"]["x-related-model"] == "library.author"
+    assert "`library.author`" in fields["author"]["description"]
     assert fields["author"]["$ref"] == "#/$defs/ref"
-    assert fields["internal_code"]["x-readonly-reason"] == "Listed in the ModelAdmin `readonly_fields`."
+    assert fields["internal_code"]["readOnly"] is True
+    assert fields["internal_code"]["description"] == "Read-only: Listed in the ModelAdmin `readonly_fields`."
     listing = tools["list_objects"]["outputSchema"]["allOf"]
     book = next(b for b in listing if b["if"]["properties"]["model"]["const"] == "library.book")
     row = book["then"]["properties"]["results"]["items"]["properties"]["fields"]["properties"]
-    assert row["is_expensive"] == {"type": ["boolean", "null"], "title": "Expensive"}
+    assert row["is_expensive"] == {"title": "Expensive", "anyOf": [{"type": "boolean"}, {"type": "null"}]}
 
 
 def test_fk_shape_is_consistent(
@@ -168,10 +171,18 @@ def test_autocomplete_unavailable_reason(client: Client, call_tool: McpCall, not
     assert data["tools_unavailable"]["autocomplete"].startswith("Needs add or change permission")
 
 
-def test_output_schemas_document_fields(super_client: Client) -> None:
+@pytest.mark.parametrize("tool_mode_name", ["generic", "per_model"])
+@pytest.mark.parametrize("output_schema", ["full", "compact"])
+def test_output_schemas_document_fields(
+    super_client: Client, settings, monkeypatch, tool_mode_name: str, output_schema: str
+) -> None:
+    monkeypatch.setitem(DEFAULTS, "TOOL_MODE", tool_mode_name)
+    settings.DJANGO_MCP_ADMIN = {"OUTPUT_SCHEMA": output_schema}
     for tool in tool_definitions(super_client).values():
+        summary = tool["outputSchema"].get("description", "")
+        assert output_schema == "compact" or not summary
         for name, prop in tool["outputSchema"]["properties"].items():
-            assert prop.get("description"), (tool["name"], name)
+            assert prop.get("description") or f"`{name}`" in summary, (tool["name"], name)
 
 
 def test_model_without_docstring(super_client: Client, call_tool: McpCall) -> None:

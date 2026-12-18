@@ -20,6 +20,8 @@ DEFAULTS: dict[str, Any] = {
     "EXCLUDE_TOOLS": [],
     "TOOL_MODE": "auto",
     "MAX_TOOLS_LIST_BYTES": 300_000,
+    "OUTPUT_SCHEMA": "none",
+    "TOOLS_LIST_PAGE_SIZE": None,
     "REVOKE_TOKENS_ON_PASSWORD_CHANGE": True,
 }
 
