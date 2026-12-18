@@ -1,43 +1,53 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION, LogEntry
 from django.contrib.admin.options import IncorrectLookupParameters
 from django.contrib.admin.utils import flatten_fieldsets, lookup_field
+from django.contrib.auth import update_session_auth_hash
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.messages.storage.base import Message
 from django.core.exceptions import (
+    BadRequest,
     FieldDoesNotExist,
     ObjectDoesNotExist,
     PermissionDenied,
     SuspiciousOperation,
     ValidationError,
 )
-from django.db import models, transaction
-from django.forms import BaseForm, ModelChoiceField, ModelMultipleChoiceField, MultiWidget
-from django.forms.widgets import SplitDateTimeWidget
-from django.http import HttpRequest, HttpResponseBase, QueryDict
+from django.core.paginator import Paginator
+from django.db import models, router, transaction
+from django.forms import ModelChoiceField, ModelMultipleChoiceField
+from django.forms.formsets import DELETION_FIELD_NAME, ORDERING_FIELD_NAME, all_valid
+from django.http import Http404, HttpRequest, HttpResponseBase, QueryDict
 from django.http.response import HttpResponseRedirectBase
 from django.utils.datastructures import MultiValueDict
-from django.utils.dateparse import parse_datetime
 from django.utils.html import strip_tags
 from django.utils.safestring import SafeData
 
+from . import outputs
 from .conf import get_setting
-from .serialization import field_value, form_initial_to_data, to_json
+from .formdata import FormDataError, current_values, encode_field, encode_form, management_form, prepopulate
+from .responses import ResponseTooLargeError, describe_response
+from .schema import editable_fields, form_schema, pk_schema
+from .serialization import field_value, to_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from django.contrib.admin import AdminSite, ModelAdmin
+    from django.contrib.admin.options import InlineModelAdmin
 
 ACTION_FLAGS = {ADDITION: "addition", CHANGE: "change", DELETION: "deletion"}
-ORDER_PARTS = 2
 MAX_FILTER_CHOICES = 50
 HISTORY_LIMIT = 50
+AUTOCOMPLETE_PAGE_SIZE = 20
+RESERVED_PARAMS = {"p", "o", "q", "e", "_to_field", "_popup", "_changelist_filters", "all"}
 
 
 def action_parts(entry: Any) -> tuple[Callable[..., Any], Any]:
@@ -46,6 +56,15 @@ def action_parts(entry: Any) -> tuple[Callable[..., Any], Any]:
         return entry[0], entry[2]
 
     return entry.func, entry.description
+
+
+def tool_label(label: str) -> str:
+    """Turn a model label into a tool name fragment."""
+    return label.replace(".", "_")
+
+
+class UnknownToolError(LookupError):
+    """Raised when a tool does not exist or is not available to the user."""
 
 
 class ToolError(Exception):
@@ -57,20 +76,6 @@ class ToolError(Exception):
         self.details = details
 
 
-@dataclass(frozen=True)
-class ToolSpec:
-    """Static definition of an MCP tool backed by an admin operation."""
-
-    name: str
-    title: str
-    description: str
-    permission: str | None
-    properties: dict[str, Any]
-    required: tuple[str, ...]
-    read_only: bool
-    destructive: bool = False
-
-
 class MessageCollector:
     """Minimal ``django.contrib.messages`` storage that keeps messages in memory."""
 
@@ -78,135 +83,106 @@ class MessageCollector:
         self.messages: list[Message] = []
 
     def add(self, level: int, message: Any, extra_tags: str = "") -> None:
-        """Store a message emitted by an admin action."""
+        """Store a message emitted by the admin."""
         self.messages.append(Message(level, message, extra_tags=extra_tags))
 
-    def __iter__(self) -> Any:
+    def __iter__(self) -> Iterator[Message]:
         return iter(self.messages)
 
     def __len__(self) -> int:
         return len(self.messages)
 
+    def as_json(self) -> list[dict[str, str]]:
+        """Return the collected messages as JSON data."""
+        return [{"level": m.level_tag or str(m.level), "message": strip_tags(str(m.message))} for m in self]
 
-MODEL_PROPERTY = {"type": "string", "description": "Model label, `app_label.model_name`."}
-PK_PROPERTY = {"type": ["string", "integer"], "description": "Primary key of the object."}
-DATA_PROPERTY = {
-    "type": "object",
-    "description": "Form field values keyed by field name, as returned by `describe_model`. "
-    "Relations take primary keys; many-to-many fields take a list of primary keys.",
+
+@dataclass
+class Tool:
+    """An MCP tool definition and the handler that runs it."""
+
+    name: str
+    title: str
+    description: str
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+    handler: Callable[..., Any]
+    read_only: bool
+    destructive: bool = False
+    bound: dict[str, Any] = field(default_factory=dict)
+
+    def definition(self) -> dict[str, Any]:
+        """Return the ``tools/list`` entry."""
+        return {
+            "name": self.name,
+            "title": self.title,
+            "description": self.description,
+            "inputSchema": self.input_schema,
+            "outputSchema": self.output_schema,
+            "annotations": {
+                "title": self.title,
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.destructive,
+                "idempotentHint": self.read_only,
+                "openWorldHint": False,
+            },
+        }
+
+
+def _input(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+
+
+def _model_enum(labels: list[str]) -> dict[str, Any]:
+    return {"type": "string", "enum": labels, "description": "Model label, `app_label.model_name`."}
+
+
+DESCRIPTIONS = {
+    "list_models": (
+        "List the models registered in the Django admin that you can access, with your "
+        "add/change/delete/view permissions on each."
+    ),
+    "describe_model": (
+        "Describe a model as configured in its ModelAdmin: JSON Schemas of the add and change forms and "
+        "inlines, readonly fields, list columns, editable columns, search fields, filters with their "
+        "choices, date hierarchy, sortable columns, actions and model tools."
+    ),
+    "list_objects": (
+        "List objects like the admin change list: search, filters (including date hierarchy parameters "
+        "such as `published_at__year`), ordering and pagination behave exactly as in the admin."
+    ),
+    "get_object": (
+        "Get one object with the fields of its admin change form, its inline rows and its `view_on_site` URL."
+    ),
+    "get_object_history": ("Get the admin change history (LogEntry) of an object."),
+    "autocomplete": (
+        "Search the objects a foreign key or many-to-many field of a form accepts. Uses the admin "
+        "autocomplete view for `autocomplete_fields` and the related ModelAdmin `get_search_results` "
+        "otherwise (also for `raw_id_fields`)."
+    ),
+    "delete_object": (
+        "Delete an object, cascading like the admin delete view. Fails when related objects are protected"
+        " or you lack permission to delete them."
+    ),
+    "run_action": (
+        "Run an admin action (see `describe_model`) on the selected objects. Actions that show an "
+        "intermediate page (like `delete_selected`) return `status: page` with the page text and form "
+        "fields: call again with `confirm: true` and any `form_data` to proceed. Actions that return a "
+        "file return it base64-encoded."
+    ),
+    "change_password": ("Set or disable the password of a user, like the admin password change form."),
 }
 
-TOOL_SPECS = (
-    ToolSpec(
-        name="list_models",
-        title="List admin models",
-        description="List the models registered in the Django admin that you can access, "
-        "with your add/change/delete/view permissions on each.",
-        permission=None,
-        properties={},
-        required=(),
-        read_only=True,
-    ),
-    ToolSpec(
-        name="describe_model",
-        title="Describe an admin model",
-        description="Describe a model as configured in its ModelAdmin: form fields, readonly fields, "
-        "list columns, search fields, filters with their choices, sortable columns and actions.",
-        permission="view",
-        properties={"model": MODEL_PROPERTY},
-        required=("model",),
-        read_only=True,
-    ),
-    ToolSpec(
-        name="list_objects",
-        title="List objects",
-        description="List objects like the admin change list: search, filters, ordering and pagination "
-        "behave exactly as in the admin.",
-        permission="view",
-        properties={
-            "model": MODEL_PROPERTY,
-            "search": {"type": "string", "description": "Search term, applied to the admin `search_fields`."},
-            "filters": {
-                "type": "object",
-                "description": 'Change list filter query parameters, e.g. {"status__exact": "draft"}. '
-                "See `describe_model` for the available filters.",
-                "additionalProperties": {"type": ["string", "integer", "number", "boolean"]},
-            },
-            "ordering": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Sortable column names, prefixed with `-` for descending order.",
-            },
-            "page": {"type": "integer", "minimum": 1, "default": 1},
-            "page_size": {"type": "integer", "minimum": 1},
-        },
-        required=("model",),
-        read_only=True,
-    ),
-    ToolSpec(
-        name="get_object",
-        title="Get an object",
-        description="Get one object with the fields shown on its admin change form.",
-        permission="view",
-        properties={"model": MODEL_PROPERTY, "pk": PK_PROPERTY},
-        required=("model", "pk"),
-        read_only=True,
-    ),
-    ToolSpec(
-        name="get_object_history",
-        title="Get object history",
-        description="Get the admin change history (LogEntry) of an object.",
-        permission="view",
-        properties={"model": MODEL_PROPERTY, "pk": PK_PROPERTY},
-        required=("model", "pk"),
-        read_only=True,
-    ),
-    ToolSpec(
-        name="create_object",
-        title="Create an object",
-        description="Create an object through the admin add form, with the same validation and hooks.",
-        permission="add",
-        properties={"model": MODEL_PROPERTY, "data": DATA_PROPERTY},
-        required=("model", "data"),
-        read_only=False,
-    ),
-    ToolSpec(
-        name="update_object",
-        title="Update an object",
-        description="Update an object through the admin change form. Only the given fields change.",
-        permission="change",
-        properties={"model": MODEL_PROPERTY, "pk": PK_PROPERTY, "data": DATA_PROPERTY},
-        required=("model", "pk", "data"),
-        read_only=False,
-    ),
-    ToolSpec(
-        name="delete_object",
-        title="Delete an object",
-        description="Delete an object, cascading like the admin delete view. Fails when related objects "
-        "are protected or you lack permission to delete them.",
-        permission="delete",
-        properties={"model": MODEL_PROPERTY, "pk": PK_PROPERTY},
-        required=("model", "pk"),
-        read_only=False,
-        destructive=True,
-    ),
-    ToolSpec(
-        name="run_action",
-        title="Run an admin action",
-        description="Run an admin action (see `describe_model`) on the selected objects.",
-        permission="action",
-        properties={
-            "model": MODEL_PROPERTY,
-            "action": {"type": "string", "description": "Action name."},
-            "pks": {"type": "array", "items": PK_PROPERTY, "minItems": 1},
-        },
-        required=("model", "action", "pks"),
-        read_only=False,
-        destructive=True,
-    ),
-)
+PK_ARG = {"type": ["string", "integer"], "description": "Primary key of the object."}
 
-SPECS_BY_NAME = {spec.name: spec for spec in TOOL_SPECS}
+
+@dataclass
+class InlineInfo:
+    """An inline formset of a change form, with the prefix the admin gives it."""
+
+    prefix: str
+    formset_class: Any
+    inline: InlineModelAdmin[Any, Any]
 
 
 class AdminTools:
@@ -214,8 +190,11 @@ class AdminTools:
 
     def __init__(self, admin_site: AdminSite, request: HttpRequest) -> None:
         self.admin_site = admin_site
-        self.request = request
+        self.messages = MessageCollector()
+        self.request = copy.copy(request)
+        self.request._messages = self.messages  # type: ignore[attr-defined]
         self._model_admins: dict[str, ModelAdmin[Any]] | None = None
+        self._tools: dict[str, Tool] | None = None
 
     @property
     def model_admins(self) -> dict[str, ModelAdmin[Any]]:
@@ -231,79 +210,316 @@ class AdminTools:
 
                 self._model_admins[model._meta.label_lower] = model_admin
 
+            self._model_admins = dict(sorted(self._model_admins.items()))
+
         return self._model_admins
 
-    def _models_with(self, permission: str | None) -> list[str]:
-        result = []
-        for label, model_admin in sorted(self.model_admins.items()):
-            if permission is None:
-                result.append(label)
-            elif permission == "view":
-                if model_admin.has_view_or_change_permission(self.request):
-                    result.append(label)
-            elif permission == "action":
-                if model_admin.get_actions(self.request):
-                    result.append(label)
-            elif model_admin.get_model_perms(self.request).get(permission):
-                result.append(label)
+    def _sub_request(
+        self,
+        method: str,
+        get: QueryDict | None = None,
+        post: QueryDict | None = None,
+        files: MultiValueDict[str, Any] | None = None,
+    ) -> HttpRequest:
+        request = copy.copy(self.request)
+        request.method = method
+        request.GET = get if get is not None else QueryDict()  # type: ignore[assignment]
+        request.POST = post if post is not None else QueryDict()  # type: ignore[assignment]
+        request._files = files if files is not None else MultiValueDict()  # type: ignore[attr-defined]
+        return request
+
+    def _labels(self, check: Callable[[ModelAdmin[Any]], bool]) -> list[str]:
+        return [label for label, model_admin in self.model_admins.items() if check(model_admin)]
+
+    def tools(self, *, with_schemas: bool = True) -> dict[str, Tool]:
+        """Return the tools available to the user, keyed by name."""
+        if self._tools is not None and with_schemas:
+            return self._tools
+
+        tools = [tool for tool in self._generic_tools() if tool is not None]
+        for label, model_admin in self.model_admins.items():
+            tools.extend(self._model_tools(label, model_admin, with_schemas=with_schemas))
+
+        result = {tool.name: tool for tool in tools}
+        if with_schemas:
+            self._tools = result
 
         return result
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Return the MCP tool definitions available to the user."""
-        tools = []
-        for spec in TOOL_SPECS:
-            labels = self._models_with(spec.permission)
-            if spec.permission is not None and not labels:
-                continue
-
-            properties = copy.deepcopy(spec.properties)
-            if "model" in properties:
-                properties["model"]["enum"] = labels
-
-            tools.append(
-                {
-                    "name": spec.name,
-                    "title": spec.title,
-                    "description": spec.description,
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": properties,
-                        "required": list(spec.required),
-                        "additionalProperties": False,
-                    },
-                    "annotations": {
-                        "title": spec.title,
-                        "readOnlyHint": spec.read_only,
-                        "destructiveHint": spec.destructive,
-                        "idempotentHint": spec.read_only,
-                        "openWorldHint": False,
-                    },
-                }
-            )
-
-        return tools
+        return [tool.definition() for tool in self.tools().values()]
 
     def call(self, name: str, arguments: dict[str, Any]) -> Any:
         """Run a tool by name."""
-        handler: Callable[..., Any] = getattr(self, f"tool_{name}")
-        spec = SPECS_BY_NAME[name]
-        missing = [arg for arg in spec.required if arg not in arguments]
+        tool = self.tools(with_schemas=False).get(name)
+        if tool is None:
+            raise UnknownToolError(name)
+
+        tool = self.tools()[name]
+        schema = tool.input_schema
+        missing = [arg for arg in schema.get("required", []) if arg not in arguments]
         if missing:
             msg = f"Missing required arguments: {', '.join(missing)}."
             raise ToolError(msg)
 
-        unknown = sorted(set(arguments) - set(spec.properties))
+        unknown = sorted(set(arguments) - set(schema["properties"]))
         if unknown:
             msg = f"Unknown arguments: {', '.join(unknown)}."
             raise ToolError(msg)
 
         try:
-            return handler(**arguments)
+            return tool.handler(**tool.bound, **arguments)
         except PermissionDenied as exc:
             raise ToolError(str(exc) or "Permission denied.") from exc
-        except (ObjectDoesNotExist, SuspiciousOperation, IncorrectLookupParameters, ValueError) as exc:
+        except FormDataError as exc:
+            raise ToolError(str(exc)) from exc
+        except (
+            ObjectDoesNotExist,
+            SuspiciousOperation,
+            IncorrectLookupParameters,
+            BadRequest,
+            Http404,
+            ResponseTooLargeError,
+            ValueError,
+            TypeError,
+        ) as exc:
             raise ToolError(str(exc) or exc.__class__.__name__) from exc
+
+    def _generic_tools(self) -> list[Tool | None]:
+        viewable = self._labels(lambda ma: ma.has_view_or_change_permission(self.request))
+        deletable = self._labels(lambda ma: ma.has_delete_permission(self.request))
+        with_actions = self._labels(lambda ma: bool(ma.get_actions(self.request)))
+        writable = self._labels(
+            lambda ma: ma.has_add_permission(self.request) or ma.has_change_permission(self.request)
+        )
+        passwords = self._labels(
+            lambda ma: hasattr(ma, "change_password_form") and ma.has_change_permission(self.request)
+        )
+        model_arg = _model_enum
+        tools: list[Tool | None] = [
+            Tool(
+                name="list_models",
+                title="List admin models",
+                description=DESCRIPTIONS["list_models"],
+                input_schema=_input({}, []),
+                output_schema=outputs.LIST_MODELS,
+                handler=self.tool_list_models,
+                read_only=True,
+            )
+        ]
+        if viewable:
+            tools += [
+                Tool(
+                    name="describe_model",
+                    title="Describe an admin model",
+                    description=DESCRIPTIONS["describe_model"],
+                    input_schema=_input({"model": model_arg(viewable)}, ["model"]),
+                    output_schema=outputs.DESCRIBE_MODEL,
+                    handler=self.tool_describe_model,
+                    read_only=True,
+                ),
+                Tool(
+                    name="list_objects",
+                    title="List objects",
+                    description=DESCRIPTIONS["list_objects"],
+                    input_schema=_input(
+                        {
+                            "model": model_arg(viewable),
+                            "search": {
+                                "type": "string",
+                                "description": "Search term for the admin `search_fields`.",
+                            },
+                            "filters": {
+                                "type": "object",
+                                "description": "Change list query parameters, e.g. "
+                                '{"status__exact": "draft"}. '
+                                "See `describe_model` for the available filters.",
+                                "additionalProperties": {"type": ["string", "integer", "number", "boolean"]},
+                            },
+                            "ordering": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Sortable column names, prefixed with `-` for "
+                                "descending order.",
+                            },
+                            "page": {"type": "integer", "minimum": 1, "default": 1},
+                            "page_size": {"type": "integer", "minimum": 1},
+                        },
+                        ["model"],
+                    ),
+                    output_schema=outputs.LIST_OBJECTS,
+                    handler=self.tool_list_objects,
+                    read_only=True,
+                ),
+                Tool(
+                    name="get_object",
+                    title="Get an object",
+                    description=DESCRIPTIONS["get_object"],
+                    input_schema=_input({"model": model_arg(viewable), "pk": PK_ARG}, ["model", "pk"]),
+                    output_schema=outputs.GET_OBJECT,
+                    handler=self.tool_get_object,
+                    read_only=True,
+                ),
+                Tool(
+                    name="get_object_history",
+                    title="Get object history",
+                    description=DESCRIPTIONS["get_object_history"],
+                    input_schema=_input({"model": model_arg(viewable), "pk": PK_ARG}, ["model", "pk"]),
+                    output_schema=outputs.HISTORY,
+                    handler=self.tool_get_object_history,
+                    read_only=True,
+                ),
+            ]
+
+        if writable:
+            tools.append(
+                Tool(
+                    name="autocomplete",
+                    title="Find values for a relation field",
+                    description=DESCRIPTIONS["autocomplete"],
+                    input_schema=_input(
+                        {
+                            "model": model_arg(writable),
+                            "field": {"type": "string", "description": "Relation field name on `model`."},
+                            "term": {"type": "string", "default": ""},
+                            "page": {"type": "integer", "minimum": 1, "default": 1},
+                        },
+                        ["model", "field"],
+                    ),
+                    output_schema=outputs.AUTOCOMPLETE,
+                    handler=self.tool_autocomplete,
+                    read_only=True,
+                )
+            )
+
+        if deletable:
+            tools.append(
+                Tool(
+                    name="delete_object",
+                    title="Delete an object",
+                    description=DESCRIPTIONS["delete_object"],
+                    input_schema=_input({"model": model_arg(deletable), "pk": PK_ARG}, ["model", "pk"]),
+                    output_schema=outputs.DELETE_RESULT,
+                    handler=self.tool_delete_object,
+                    read_only=False,
+                    destructive=True,
+                )
+            )
+
+        if with_actions:
+            tools.append(
+                Tool(
+                    name="run_action",
+                    title="Run an admin action",
+                    description=DESCRIPTIONS["run_action"],
+                    input_schema=_input(
+                        {
+                            "model": model_arg(with_actions),
+                            "action": {"type": "string", "description": "Action name."},
+                            "pks": {"type": "array", "items": PK_ARG, "minItems": 1},
+                            "confirm": {
+                                "type": "boolean",
+                                "default": False,
+                                "description": "Submit the confirmation step (`post=yes`).",
+                            },
+                            "form_data": {
+                                "type": "object",
+                                "description": "Extra form fields to submit with the action.",
+                                "additionalProperties": {
+                                    "type": ["string", "integer", "number", "boolean", "array"],
+                                },
+                            },
+                        },
+                        ["model", "action", "pks"],
+                    ),
+                    output_schema=outputs.ACTION_RESULT,
+                    handler=self.tool_run_action,
+                    read_only=False,
+                    destructive=True,
+                )
+            )
+
+        if passwords:
+            tools.append(
+                Tool(
+                    name="change_password",
+                    title="Change a user's password",
+                    description=DESCRIPTIONS["change_password"],
+                    input_schema=_input(
+                        {
+                            "model": model_arg(passwords),
+                            "pk": PK_ARG,
+                            "password1": {"type": "string", "writeOnly": True},
+                            "password2": {"type": "string", "writeOnly": True},
+                            "usable_password": {
+                                "type": "boolean",
+                                "default": True,
+                                "description": "Set to false to disable password-based authentication.",
+                            },
+                        },
+                        ["model", "pk"],
+                    ),
+                    output_schema=outputs.CHANGE_PASSWORD,
+                    handler=self.tool_change_password,
+                    read_only=False,
+                )
+            )
+
+        return tools
+
+    def _model_tools(self, label: str, model_admin: ModelAdmin[Any], *, with_schemas: bool) -> list[Tool]:
+        tools = []
+        name = str(model_admin.opts.verbose_name)
+        empty: dict[str, Any] = {"type": "object", "properties": {}}
+        if model_admin.has_add_permission(self.request):
+            tools.append(
+                Tool(
+                    name=f"create_{tool_label(label)}",
+                    title=f"Create {name}",
+                    description=f"Create a {name} (`{label}`) through the admin add form and its inlines, "
+                    "with "
+                    "the same validation, hooks and history.",
+                    input_schema=self._create_schema(model_admin) if with_schemas else empty,
+                    output_schema=outputs.SAVE_RESULT,
+                    handler=self.tool_create,
+                    read_only=False,
+                    bound={"label": label},
+                )
+            )
+
+        if model_admin.has_change_permission(self.request):
+            tools.append(
+                Tool(
+                    name=f"update_{tool_label(label)}",
+                    title=f"Update {name}",
+                    description=f"Update a {name} (`{label}`) through the admin change form. Only the given "
+                    "fields change; inline rows with `pk` are changed (or deleted with `DELETE: true`), rows "
+                    "without `pk` are added.",
+                    input_schema=self._update_schema(model_admin) if with_schemas else empty,
+                    output_schema=outputs.SAVE_RESULT,
+                    handler=self.tool_update,
+                    read_only=False,
+                    bound={"label": label},
+                )
+            )
+            if model_admin.list_editable:
+                tools.append(
+                    Tool(
+                        name=f"bulk_edit_{tool_label(label)}",
+                        title=f"Bulk edit {model_admin.opts.verbose_name_plural}",
+                        description=f"Edit the `list_editable` columns of several {name} objects at once, "
+                        "like "
+                        "saving the admin change list.",
+                        input_schema=self._bulk_schema(model_admin) if with_schemas else empty,
+                        output_schema=outputs.BULK_EDIT,
+                        handler=self.tool_bulk_edit,
+                        read_only=False,
+                        bound={"label": label},
+                    )
+                )
+
+        return tools
 
     def _get_model_admin(self, label: Any) -> ModelAdmin[Any]:
         model_admin = self.model_admins.get(str(label).lower())
@@ -313,17 +529,139 @@ class AdminTools:
 
         return model_admin
 
-    def _get_object(self, model_admin: ModelAdmin[Any], pk: Any) -> models.Model:
-        obj: models.Model | None = model_admin.get_object(self.request, str(pk))
+    def _get_object(
+        self, model_admin: ModelAdmin[Any], pk: Any, request: HttpRequest | None = None
+    ) -> models.Model:
+        obj: models.Model | None = model_admin.get_object(request or self.request, str(pk))
         if obj is None:
             msg = f"{model_admin.opts.verbose_name} with pk {pk!r} does not exist."
             raise ToolError(msg)
 
         return obj
 
+    def _placeholder(self, model_admin: ModelAdmin[Any]) -> models.Model:
+        placeholder: models.Model = model_admin.model()
+        return placeholder
+
+    def _form_class(self, model_admin: ModelAdmin[Any], obj: models.Model | None, *, change: bool) -> Any:
+        fieldsets = model_admin.get_fieldsets(self.request, obj)
+        return model_admin.get_form(self.request, obj, change=change, fields=flatten_fieldsets(fieldsets))
+
+    def _inlines(
+        self, model_admin: ModelAdmin[Any], request: HttpRequest, obj: models.Model | None
+    ) -> list[InlineInfo]:
+        args: list[Any] = [request] if obj is None else [request, obj]
+        prefixes: dict[str, int] = {}
+        result = []
+        for formset_class, inline in model_admin.get_formsets_with_inlines(*args):
+            prefix = formset_class.get_default_prefix()
+            prefixes[prefix] = prefixes.get(prefix, 0) + 1
+            if prefixes[prefix] != 1 or not prefix:
+                prefix = f"{prefix}-{prefixes[prefix]}"
+
+            result.append(InlineInfo(prefix, formset_class, inline))
+
+        return result
+
+    def _inline_skip(self, formset: Any) -> set[str]:
+        skip = {DELETION_FIELD_NAME, ORDERING_FIELD_NAME, formset.model._meta.pk.name}
+        fk = getattr(formset, "fk", None)
+        if fk is not None:
+            skip.add(fk.name)
+
+        for attr in ("ct_field", "ct_fk_field"):
+            if (field_obj := getattr(formset, attr, None)) is not None:
+                skip.add(field_obj.name)
+
+        return skip
+
+    def _inline_schemas(self, model_admin: ModelAdmin[Any], obj: models.Model | None) -> dict[str, Any]:
+        parent = obj if obj is not None else self._placeholder(model_admin)
+        schemas: dict[str, Any] = {}
+        for info in self._inlines(model_admin, self.request, obj):
+            formset = info.formset_class(
+                instance=parent, prefix=info.prefix, queryset=info.inline.get_queryset(self.request).none()
+            )
+            extra: dict[str, Any] = {
+                "pk": {
+                    **pk_schema(info.inline.model),
+                    "description": "Existing row to change; omit to add a row.",
+                }
+            }
+            if formset.can_delete:
+                extra[DELETION_FIELD_NAME] = {"type": "boolean", "description": "Delete this existing row."}
+
+            row = form_schema(formset.empty_form, exclude=self._inline_skip(formset), extra=extra)
+            schemas[info.prefix] = {
+                "type": "array",
+                "title": str(info.inline.opts.verbose_name_plural),
+                "description": f"Rows of `{info.inline.opts.label_lower}`. Permissions: "
+                f"add={info.inline.has_add_permission(self.request, obj)}, "
+                f"change={info.inline.has_change_permission(self.request, obj)}, "
+                f"delete={info.inline.has_delete_permission(self.request, obj)}.",
+                "items": row,
+            }
+            max_num = info.inline.get_max_num(self.request, obj)
+            if max_num is not None:
+                schemas[info.prefix]["maxItems"] = max_num
+
+        return schemas
+
+    def _data_schema(
+        self, model_admin: ModelAdmin[Any], obj: models.Model | None, *, change: bool
+    ) -> dict[str, Any]:
+        form = self._form_class(model_admin, obj, change=change)()
+        schema = form_schema(form, partial=change)
+        prepopulated = model_admin.get_prepopulated_fields(self.request, obj)
+        for target, sources in prepopulated.items():
+            if target in schema["properties"]:
+                schema["properties"][target]["description"] = (
+                    schema["properties"][target].get("description", "")
+                    + f" Filled from {', '.join(sources)} when empty."
+                ).strip()
+                if "required" in schema and target in schema["required"]:
+                    schema["required"].remove(target)
+
+        return schema
+
+    def _create_schema(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
+        properties: dict[str, Any] = {"data": self._data_schema(model_admin, None, change=False)}
+        inlines = self._inline_schemas(model_admin, None)
+        if inlines:
+            properties["inlines"] = {"type": "object", "properties": inlines, "additionalProperties": False}
+
+        return _input(properties, ["data"])
+
+    def _update_schema(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
+        placeholder = self._placeholder(model_admin)
+        properties: dict[str, Any] = {
+            "pk": {**pk_schema(model_admin.model), "description": "Primary key of the object."},
+            "data": self._data_schema(model_admin, placeholder, change=True),
+        }
+        inlines = self._inline_schemas(model_admin, placeholder)
+        if inlines:
+            properties["inlines"] = {"type": "object", "properties": inlines, "additionalProperties": False}
+
+        if model_admin.save_as and model_admin.has_add_permission(self.request):
+            properties["save_as_new"] = {
+                "type": "boolean",
+                "default": False,
+                "description": "Save as a new object (the admin `save_as` button) instead of changing "
+                "this one.",
+            }
+
+        return _input(properties, ["pk"])
+
+    def _bulk_schema(self, model_admin: ModelAdmin[Any]) -> dict[str, Any]:
+        formset_class = model_admin.get_changelist_formset(self.request)
+        form = formset_class(queryset=model_admin.model._default_manager.none()).empty_form
+        pk_name = model_admin.opts.pk.name
+        row = form_schema(form, partial=True, exclude={pk_name}, extra={"pk": pk_schema(model_admin.model)})
+        row["required"] = ["pk"]
+        return _input({"rows": {"type": "array", "items": row, "minItems": 1}}, ["rows"])
+
     def _changelist(self, model_admin: ModelAdmin[Any], params: QueryDict, page_size: int) -> Any:
-        request = copy.copy(self.request)
-        request.GET = params  # type: ignore[assignment]
+        request = self._sub_request("GET", get=params)
         list_display = model_admin.get_list_display(request)
         changelist_class = model_admin.get_changelist(request)
         return changelist_class(
@@ -358,13 +696,13 @@ class AdminTools:
 
         return columns
 
-    def _display_value(self, name: str, obj: models.Model, model_admin: ModelAdmin[Any]) -> Any:
+    def _display_value(self, name: str, obj: models.Model, admin_obj: Any) -> Any:
         try:
-            field, attr, value = lookup_field(name, obj, model_admin)
+            field_obj, attr, value = lookup_field(name, obj, admin_obj)
         except (AttributeError, ObjectDoesNotExist):
             return None
 
-        if field is not None and field.many_to_many:
+        if field_obj is not None and field_obj.many_to_many:
             return [to_json(pk) for pk in value.values_list("pk", flat=True)]
 
         if isinstance(value, SafeData):
@@ -375,31 +713,47 @@ class AdminTools:
 
         return to_json(value)
 
+    def _object_fields(self, admin_obj: Any, obj: models.Model, names: list[str]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for name in names:
+            try:
+                model_field = admin_obj.opts.get_field(name)
+            except FieldDoesNotExist:
+                fields[name] = self._display_value(name, obj, admin_obj)
+            else:
+                fields[name] = field_value(obj, model_field)
+
+        return fields
+
     def tool_list_models(self) -> Any:
         """List registered models visible to the user."""
-        models_ = []
-        for label, model_admin in sorted(self.model_admins.items()):
-            opts = model_admin.opts
-            models_.append(
+        return {
+            "models": [
                 {
                     "model": label,
-                    "app_label": opts.app_label,
-                    "app_verbose_name": str(opts.app_config.verbose_name),
-                    "verbose_name": str(opts.verbose_name),
-                    "verbose_name_plural": str(opts.verbose_name_plural),
+                    "app_label": model_admin.opts.app_label,
+                    "app_verbose_name": str(model_admin.opts.app_config.verbose_name),
+                    "verbose_name": str(model_admin.opts.verbose_name),
+                    "verbose_name_plural": str(model_admin.opts.verbose_name_plural),
                     "permissions": model_admin.get_model_perms(self.request),
                 }
-            )
+                for label, model_admin in self.model_admins.items()
+            ]
+        }
 
-        return {"models": models_}
+    def _require_view(self, model_admin: ModelAdmin[Any], obj: models.Model | None = None) -> None:
+        if not model_admin.has_view_or_change_permission(self.request, obj):
+            msg = (
+                "You do not have permission to view this model."
+                if obj is None
+                else ("You do not have permission to view this object.")
+            )
+            raise ToolError(msg)
 
     def tool_describe_model(self, model: str) -> Any:
         """Describe the admin configuration of a model."""
         model_admin = self._get_model_admin(model)
-        if not model_admin.has_view_or_change_permission(self.request):
-            msg = "You do not have permission to view this model."
-            raise ToolError(msg)
-
+        self._require_view(model_admin)
         changelist = self._changelist(model_admin, QueryDict(), int(get_setting("DEFAULT_PAGE_SIZE")))
         filters = []
         for spec in changelist.filter_specs:
@@ -409,66 +763,47 @@ class AdminTools:
                 choices.append(
                     {
                         "display": to_json(choice["display"]),
-                        "filters": {key: query[key] for key in query},
+                        "filters": {key: query[key] for key in query if key not in RESERVED_PARAMS},
                     }
                 )
 
             filters.append({"title": to_json(spec.title), "choices": choices})
 
+        label = model_admin.opts.label_lower
         result: dict[str, Any] = {
-            "model": model_admin.opts.label_lower,
+            "model": label,
             "verbose_name": str(model_admin.opts.verbose_name),
             "permissions": model_admin.get_model_perms(self.request),
             "list_display": [name for name in changelist.list_display if name != "action_checkbox"],
+            "list_editable": list(changelist.list_editable),
             "sortable_columns": self._sortable_columns(changelist),
             "search_fields": list(model_admin.get_search_fields(self.request)),
             "filters": filters,
             "date_hierarchy": model_admin.date_hierarchy,
             "actions": [
-                {"name": name, "description": to_json(action_parts(entry)[1])}
+                {"name": name, "description": str(to_json(action_parts(entry)[1]))}
                 for name, entry in model_admin.get_actions(self.request).items()
             ],
             "readonly_fields": list(model_admin.get_readonly_fields(self.request)),
+            "autocomplete_fields": list(model_admin.get_autocomplete_fields(self.request)),
+            "raw_id_fields": list(model_admin.raw_id_fields),
+            "prepopulated_fields": {
+                k: list(v) for k, v in model_admin.get_prepopulated_fields(self.request).items()
+            },
+            "save_as": bool(model_admin.save_as),
+            "tools": [
+                name
+                for name, tool in self.tools(with_schemas=False).items()
+                if tool.bound.get("label") == label
+            ],
         }
         if model_admin.has_add_permission(self.request):
-            form_class = model_admin.get_form(self.request, None, change=False)
-            result["add_form_fields"] = self._describe_form(form_class())
+            result["add_schema"] = self._create_schema(model_admin)
 
         if model_admin.has_change_permission(self.request):
-            form_class = model_admin.get_form(self.request, None, change=True)
-            result["change_form_fields"] = self._describe_form(form_class())
+            result["change_schema"] = self._update_schema(model_admin)
 
         return result
-
-    def _describe_form(self, form: BaseForm) -> list[dict[str, Any]]:
-        fields = []
-        for name, field in form.fields.items():
-            description: dict[str, Any] = {
-                "name": name,
-                "label": to_json(field.label) if field.label else name,
-                "type": field.__class__.__name__,
-                "required": field.required,
-                "help_text": strip_tags(str(field.help_text)) if field.help_text else "",
-            }
-            if field.disabled:
-                description["disabled"] = True
-
-            if isinstance(field, ModelChoiceField):
-                description["related_model"] = field.queryset.model._meta.label_lower  # type: ignore[union-attr]
-                description["multiple"] = isinstance(field, ModelMultipleChoiceField)
-            elif choices := getattr(field, "choices", None):
-                description["choices"] = [
-                    {"value": to_json(value), "label": to_json(label)}
-                    for value, label in list(choices)[:MAX_FILTER_CHOICES]
-                    if not isinstance(label, list | tuple)
-                ]
-
-            if (max_length := getattr(field, "max_length", None)) is not None:
-                description["max_length"] = max_length
-
-            fields.append(description)
-
-        return fields
 
     def tool_list_objects(
         self,
@@ -481,15 +816,12 @@ class AdminTools:
     ) -> Any:
         """List objects through the admin change list."""
         model_admin = self._get_model_admin(model)
-        if not model_admin.has_view_or_change_permission(self.request):
-            msg = "You do not have permission to view this model."
-            raise ToolError(msg)
-
+        self._require_view(model_admin)
         max_page_size = int(get_setting("MAX_PAGE_SIZE"))
         size = max(1, min(int(page_size or get_setting("DEFAULT_PAGE_SIZE")), max_page_size))
         params = QueryDict(mutable=True)
         for key, value in (filters or {}).items():
-            if key in {"p", "o", "q", "e", "_to_field", "_popup", "all"}:
+            if key in RESERVED_PARAMS:
                 msg = f"Reserved filter parameter {key!r}."
                 raise ToolError(msg)
 
@@ -517,14 +849,6 @@ class AdminTools:
         params._mutable = False
         changelist = self._changelist(model_admin, params, size)
         columns = [name for name in changelist.list_display if name != "action_checkbox"]
-        results = [
-            {
-                "pk": to_json(obj.pk),
-                "str": str(obj),
-                "fields": {name: self._display_value(name, obj, model_admin) for name in columns},
-            }
-            for obj in changelist.result_list
-        ]
         return {
             "model": model_admin.opts.label_lower,
             "count": changelist.result_count,
@@ -533,46 +857,68 @@ class AdminTools:
             "page_size": size,
             "num_pages": changelist.paginator.num_pages,
             "columns": columns,
-            "results": results,
+            "results": [
+                {
+                    "pk": to_json(obj.pk),
+                    "str": str(obj),
+                    "fields": {name: self._display_value(name, obj, model_admin) for name in columns},
+                }
+                for obj in changelist.result_list
+            ],
         }
 
     def tool_get_object(self, model: str, pk: Any) -> Any:
-        """Return one object with its change form fields."""
+        """Return one object with its change form fields and inline rows."""
         model_admin = self._get_model_admin(model)
         obj = self._get_object(model_admin, pk)
-        if not model_admin.has_view_or_change_permission(self.request, obj):
-            msg = "You do not have permission to view this object."
-            raise ToolError(msg)
+        self._require_view(model_admin, obj)
+        names = flatten_fieldsets(model_admin.get_fieldsets(self.request, obj))
+        inlines = {}
+        for info in self._inlines(model_admin, self.request, obj):
+            if not info.inline.has_view_or_change_permission(self.request, obj):
+                continue
 
-        fields: dict[str, Any] = {}
-        for name in flatten_fieldsets(model_admin.get_fieldsets(self.request, obj)):
-            try:
-                field = model_admin.opts.get_field(name)
-            except FieldDoesNotExist:
-                fields[name] = self._display_value(name, obj, model_admin)
-            else:
-                fields[name] = field_value(obj, field)  # type: ignore[arg-type]
+            formset = info.formset_class(
+                instance=obj, prefix=info.prefix, queryset=info.inline.get_queryset(self.request)
+            )
+            skip = self._inline_skip(formset)
+            inline_names = [
+                name
+                for name in flatten_fieldsets(info.inline.get_fieldsets(self.request, obj))
+                if name not in skip
+            ]
+            inlines[info.prefix] = {
+                "model": info.inline.opts.label_lower,
+                "verbose_name": str(info.inline.opts.verbose_name),
+                "rows": [
+                    {
+                        "pk": to_json(form.instance.pk),
+                        "str": str(form.instance),
+                        "fields": self._object_fields(info.inline, form.instance, inline_names),
+                    }
+                    for form in formset.initial_forms
+                ],
+            }
 
         return {
             "model": model_admin.opts.label_lower,
             "pk": to_json(obj.pk),
             "str": str(obj),
-            "fields": fields,
+            "fields": self._object_fields(model_admin, obj, names),
             "readonly_fields": list(model_admin.get_readonly_fields(self.request, obj)),
             "permissions": {
                 "change": model_admin.has_change_permission(self.request, obj),
                 "delete": model_admin.has_delete_permission(self.request, obj),
             },
+            "view_on_site": model_admin.get_view_on_site_url(obj),
+            "inlines": inlines,
         }
 
     def tool_get_object_history(self, model: str, pk: Any) -> Any:
         """Return the LogEntry history of an object."""
         model_admin = self._get_model_admin(model)
         obj = self._get_object(model_admin, pk)
-        if not model_admin.has_view_or_change_permission(self.request, obj):
-            msg = "You do not have permission to view this object."
-            raise ToolError(msg)
-
+        self._require_view(model_admin, obj)
         entries = (
             LogEntry.objects.filter(
                 object_id=str(obj.pk),
@@ -595,96 +941,268 @@ class AdminTools:
             ],
         }
 
-    def _form_data(self, form: BaseForm, values: dict[str, Any]) -> dict[str, Any]:
-        unknown = sorted(set(values) - set(form.fields))
+    def _encode_inlines(  # noqa: C901, PLR0912
+        self,
+        model_admin: ModelAdmin[Any],
+        source: models.Model | None,
+        target: models.Model | None,
+        rows_by_prefix: dict[str, Any],
+        post: QueryDict,
+        files: MultiValueDict[str, Any],
+    ) -> None:
+        source_formsets = {}
+        if source is not None:
+            for info in self._inlines(model_admin, self.request, source):
+                source_formsets[info.prefix] = info.formset_class(
+                    instance=source, prefix=info.prefix, queryset=info.inline.get_queryset(self.request)
+                )
+
+        parent = target if target is not None else self._placeholder(model_admin)
+        infos = self._inlines(model_admin, self.request, target)
+        unknown = sorted(set(rows_by_prefix) - {info.prefix for info in infos})
         if unknown:
-            msg = f"Fields not editable in this form: {', '.join(unknown)}."
-            raise ToolError(msg, {"editable_fields": list(form.fields)})
+            available = ", ".join(info.prefix for info in infos)
+            msg = f"Unknown inlines: {', '.join(unknown)}. Available inlines: {available}."
+            raise ToolError(msg)
 
-        data: dict[str, Any] = {}
-        for name, value in values.items():
-            widget = form.fields[name].widget
-            html_name = form.add_prefix(name)
-            if isinstance(widget, MultiWidget):
-                for index, part in enumerate(self._widget_parts(widget, value)):
-                    data[f"{html_name}_{index}"] = part
+        for info in infos:
+            formset = info.formset_class(
+                instance=parent, prefix=info.prefix, queryset=info.inline.get_queryset(self.request).none()
+            )
+            skip = self._inline_skip(formset)
+            pk_name = info.inline.model._meta.pk.name
+            existing = source_formsets[info.prefix].initial_forms if info.prefix in source_formsets else []
+            entries: list[dict[str, Any]] = [
+                {"form": form, "values": current_values(form, skip), "delete": False, "pk": form.instance.pk}
+                for form in existing
+            ]
+            by_pk = {str(entry["pk"]): entry for entry in entries}
+            rows = rows_by_prefix.get(info.prefix) or []
+            if not isinstance(rows, list):
+                msg = f"Inline {info.prefix!r} expects a list of rows."
+                raise ToolError(msg)
 
+            for row in rows:
+                if not isinstance(row, dict):
+                    msg = f"Inline {info.prefix!r} rows must be objects."
+                    raise ToolError(msg)
+
+                values = dict(row)
+                row_pk = values.pop("pk", None)
+                delete = bool(values.pop(DELETION_FIELD_NAME, False))
+                if delete and not formset.can_delete:
+                    msg = f"You cannot delete rows of inline {info.prefix!r}."
+                    raise ToolError(msg)
+
+                if row_pk is None:
+                    entries.append(
+                        {"form": formset.empty_form, "values": values, "delete": delete, "pk": None}
+                    )
+                    continue
+
+                entry = by_pk.get(str(row_pk))
+                if entry is None:
+                    msg = f"Inline {info.prefix!r} has no row with pk {row_pk!r}."
+                    raise ToolError(msg)
+
+                entry["values"].update(values)
+                entry["delete"] = delete
+
+            management_form(post, info.prefix, len(entries), len(existing))
+            for index, entry in enumerate(entries):
+                allowed = editable_fields(entry["form"], skip)
+                unknown_fields = sorted(set(entry["values"]) - set(allowed))
+                if unknown_fields:
+                    msg = (
+                        f"Fields not editable in inline {info.prefix!r}: {', '.join(unknown_fields)}. "
+                        f"Editable fields: {', '.join(allowed)}."
+                    )
+                    raise ToolError(msg)
+
+                row_prefix = f"{info.prefix}-{index}"
+                for name, value in entry["values"].items():
+                    encode_field(allowed[name], f"{row_prefix}-{name}", value, post, files)
+
+                if entry["pk"] is not None:
+                    post[f"{row_prefix}-{pk_name}"] = str(entry["pk"])
+
+                if entry["delete"]:
+                    post[f"{row_prefix}-{DELETION_FIELD_NAME}"] = "on"
+
+    def _formset_errors(self, formsets: list[Any]) -> dict[str, Any]:
+        errors = {}
+        for formset in formsets:
+            if formset.is_valid():
+                continue
+
+            errors[formset.prefix] = {
+                "rows": [form.errors.get_json_data() for form in formset.forms],
+                "non_form_errors": list(formset.non_form_errors()),
+            }
+
+        return errors
+
+    def _save(
+        self,
+        model_admin: ModelAdmin[Any],
+        obj: models.Model | None,
+        data: dict[str, Any],
+        inlines: dict[str, Any] | None,
+        *,
+        save_as_new: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            msg = "`data` must be an object."
+            raise ToolError(msg)
+
+        add = obj is None or save_as_new
+        target = None if add else obj
+        form_class = self._form_class(model_admin, target, change=not add)
+        if obj is not None:
+            change_form = self._form_class(model_admin, obj, change=True)(instance=obj)
+            allowed = set(editable_fields(form_class()))
+            current = {k: v for k, v in current_values(change_form).items() if k in allowed}
+        else:
+            current = current_values(form_class())
+
+        values = {**current, **data}
+
+        if add:
+            values = prepopulate(
+                model_admin.get_prepopulated_fields(self.request, target), form_class(), values
+            )
+
+        post = QueryDict(mutable=True)
+        files: MultiValueDict[str, Any] = MultiValueDict()
+        encode_form(form_class(), values, post, files)
+        self._encode_inlines(model_admin, obj, target, inlines or {}, post, files)
+        if save_as_new:
+            post["_saveasnew"] = "Save as new"
+
+        request = self._sub_request("POST", post=post, files=files)
+        with transaction.atomic(using=router.db_for_write(model_admin.model)):
+            form = form_class(request.POST, request.FILES, instance=target)
+            formsets, _inline_instances = model_admin._create_formsets(  # type: ignore[attr-defined]
+                request, form.instance, change=not add
+            )
+            form_validated = form.is_valid()
+            new_object = (
+                model_admin.save_form(request, form, change=not add) if form_validated else form.instance
+            )
+            if not (all_valid(formsets) and form_validated):
+                msg = "The form is not valid."
+                raise ToolError(
+                    msg, {"form": form.errors.get_json_data(), "inlines": self._formset_errors(formsets)}
+                )
+
+            model_admin.save_model(request, new_object, form, not add)
+            model_admin.save_related(request, form, formsets, not add)
+            change_message = model_admin.construct_change_message(request, form, formsets, add)
+            if add:
+                model_admin.log_addition(request, new_object, change_message)
             else:
-                data[html_name] = value
-
-        return data
-
-    def _widget_parts(self, widget: MultiWidget, value: Any) -> list[Any]:
-        if isinstance(value, list | tuple):
-            return list(value)
-
-        parsed = value
-        if isinstance(widget, SplitDateTimeWidget) and isinstance(value, str):
-            parsed = parse_datetime(value) or value
-
-        if isinstance(parsed, str):
-            return [parsed]
-
-        return list(widget.decompress(parsed) or [])
-
-    def _raise_form_errors(self, form: BaseForm) -> None:
-        msg = "The form is not valid."
-        raise ToolError(msg, form.errors.get_json_data())
-
-    def tool_create_object(self, model: str, data: dict[str, Any]) -> Any:
-        """Create an object through the admin add form."""
-        model_admin = self._get_model_admin(model)
-        if not model_admin.has_add_permission(self.request):
-            msg = "You do not have permission to add this model."
-            raise ToolError(msg)
-
-        form_class = model_admin.get_form(self.request, None, change=False)
-        form = form_class(data=self._form_data(form_class(), data), files=MultiValueDict())
-        if not form.is_valid():
-            self._raise_form_errors(form)
-
-        with transaction.atomic(using=model_admin.model._default_manager.db):
-            obj = model_admin.save_form(self.request, form, change=False)
-            model_admin.save_model(self.request, obj, form, change=False)
-            model_admin.save_related(self.request, form, formsets=[], change=False)
-            change_message = model_admin.construct_change_message(self.request, form, None, add=True)
-            model_admin.log_addition(self.request, obj, change_message)
-
-        return {"model": model_admin.opts.label_lower, "pk": to_json(obj.pk), "str": str(obj)}
-
-    def tool_update_object(self, model: str, pk: Any, data: dict[str, Any]) -> Any:
-        """Update an object through the admin change form."""
-        model_admin = self._get_model_admin(model)
-        obj = self._get_object(model_admin, pk)
-        if not model_admin.has_change_permission(self.request, obj):
-            msg = "You do not have permission to change this object."
-            raise ToolError(msg)
-
-        form_class = model_admin.get_form(self.request, obj, change=True)
-        unbound = form_class(instance=obj)
-        current = {
-            name: form_initial_to_data(unbound[name].initial)
-            for name, field in unbound.fields.items()
-            if not field.disabled and not field.widget.needs_multipart_form
-        }
-        form = form_class(
-            data=self._form_data(unbound, {**current, **data}), files=MultiValueDict(), instance=obj
-        )
-        if not form.is_valid():
-            self._raise_form_errors(form)
-
-        with transaction.atomic(using=model_admin.model._default_manager.db):
-            obj = model_admin.save_form(self.request, form, change=True)
-            model_admin.save_model(self.request, obj, form, change=True)
-            model_admin.save_related(self.request, form, formsets=[], change=True)
-            change_message = model_admin.construct_change_message(self.request, form, None)
-            model_admin.log_change(self.request, obj, change_message)
+                model_admin.log_change(request, new_object, change_message)
 
         return {
             "model": model_admin.opts.label_lower,
-            "pk": to_json(obj.pk),
-            "str": str(obj),
-            "changed_fields": form.changed_data,
+            "pk": to_json(new_object.pk),
+            "str": str(new_object),
+            "created": add,
+            "changed_fields": list(form.changed_data),
+            "change_message": to_json(change_message),
+            "messages": self.messages.as_json(),
+        }
+
+    def tool_create(self, label: str, data: dict[str, Any], inlines: dict[str, Any] | None = None) -> Any:
+        """Create an object through the admin add form."""
+        model_admin = self._get_model_admin(label)
+        if not model_admin.has_add_permission(self.request):
+            raise PermissionDenied
+
+        return self._save(model_admin, None, data, inlines)
+
+    def tool_update(
+        self,
+        label: str,
+        pk: Any,
+        data: dict[str, Any] | None = None,
+        inlines: dict[str, Any] | None = None,
+        save_as_new: bool = False,  # noqa: FBT001, FBT002
+    ) -> Any:
+        """Update an object through the admin change form."""
+        model_admin = self._get_model_admin(label)
+        obj = self._get_object(model_admin, pk)
+        if save_as_new:
+            if not (model_admin.save_as and model_admin.has_add_permission(self.request)):
+                raise PermissionDenied
+
+            self._require_view(model_admin, obj)
+        elif not model_admin.has_change_permission(self.request, obj):
+            msg = "You do not have permission to change this object."
+            raise ToolError(msg)
+
+        return self._save(model_admin, obj, data or {}, inlines, save_as_new=save_as_new)
+
+    def tool_bulk_edit(self, label: str, rows: list[dict[str, Any]]) -> Any:
+        """Save ``list_editable`` columns like the admin change list."""
+        model_admin = self._get_model_admin(label)
+        if not model_admin.has_change_permission(self.request):
+            raise PermissionDenied
+
+        formset_class = model_admin.get_changelist_formset(self.request)
+        prefix = formset_class.get_default_prefix()
+        pk_name = model_admin.opts.pk.name
+        pks = [str(row.get("pk")) for row in rows]
+        queryset = model_admin.get_queryset(self.request).filter(pk__in=pks)
+        forms_by_pk = {str(form.instance.pk): form for form in formset_class(queryset=queryset).forms}
+        missing = [pk for pk in pks if pk not in forms_by_pk]
+        if missing:
+            msg = f"Objects not found: {', '.join(missing)}."
+            raise ToolError(msg)
+
+        post = QueryDict(mutable=True)
+        files: MultiValueDict[str, Any] = MultiValueDict()
+        management_form(post, prefix, len(rows), len(rows))
+        for index, row in enumerate(rows):
+            form = forms_by_pk[str(row["pk"])]
+            allowed = editable_fields(form, {pk_name})
+            values = {k: v for k, v in row.items() if k != "pk"}
+            unknown = sorted(set(values) - set(allowed))
+            if unknown:
+                msg = f"Columns not editable: {', '.join(unknown)}. Editable columns: {', '.join(allowed)}."
+                raise ToolError(msg)
+
+            for name, value in {**current_values(form, {pk_name}), **values}.items():
+                encode_field(allowed[name], f"{prefix}-{index}-{name}", value, post, files)
+
+            post[f"{prefix}-{index}-{pk_name}"] = str(row["pk"])
+
+        request = self._sub_request("POST", post=post, files=files)
+        formset = formset_class(
+            request.POST, request.FILES, queryset=model_admin.get_queryset(request).filter(pk__in=pks)
+        )
+        if not formset.is_valid():
+            msg = "The change list form is not valid."
+            raise ToolError(msg, self._formset_errors([formset]))
+
+        changed = []
+        with transaction.atomic(using=router.db_for_write(model_admin.model)):
+            for form in formset.forms:
+                if not form.has_changed():
+                    continue
+
+                obj = model_admin.save_form(request, form, change=True)
+                model_admin.save_model(request, obj, form, change=True)
+                model_admin.save_related(request, form, formsets=[], change=True)
+                model_admin.log_change(
+                    request, obj, model_admin.construct_change_message(request, form, None)
+                )
+                changed.append(to_json(obj.pk))
+
+        return {
+            "model": model_admin.opts.label_lower,
+            "changed": changed,
+            "messages": self.messages.as_json(),
         }
 
     def tool_delete_object(self, model: str, pk: Any) -> Any:
@@ -705,13 +1223,24 @@ class AdminTools:
             raise ToolError(msg, {"protected": [strip_tags(str(p)) for p in protected]})
 
         result = {"model": model_admin.opts.label_lower, "pk": to_json(obj.pk), "str": str(obj)}
-        with transaction.atomic(using=model_admin.model._default_manager.db):
+        with transaction.atomic(using=router.db_for_write(model_admin.model)):
             model_admin.log_deletions(self.request, [obj])  # type: ignore[arg-type]
             model_admin.delete_model(self.request, obj)
 
-        return {**result, "deleted": {str(k): v for k, v in model_count.items()}}
+        return {
+            **result,
+            "deleted": {str(k): v for k, v in model_count.items()},
+            "messages": self.messages.as_json(),
+        }
 
-    def tool_run_action(self, model: str, action: str, pks: list[Any]) -> Any:
+    def tool_run_action(
+        self,
+        model: str,
+        action: str,
+        pks: list[Any],
+        confirm: bool = False,  # noqa: FBT001, FBT002
+        form_data: dict[str, Any] | None = None,
+    ) -> Any:
         """Run an admin action on the selected objects."""
         model_admin = self._get_model_admin(model)
         actions = model_admin.get_actions(self.request)
@@ -719,36 +1248,143 @@ class AdminTools:
             msg = f"Unknown action {action!r}. Available actions: {', '.join(actions)}."
             raise ToolError(msg)
 
-        queryset = model_admin.get_queryset(self.request).filter(pk__in=[str(pk) for pk in pks])
+        selected = [str(pk) for pk in pks]
+        queryset = model_admin.get_queryset(self.request).filter(pk__in=selected)
         if not queryset.exists():
             msg = "None of the selected objects exist."
             raise ToolError(msg)
 
         post = QueryDict(mutable=True)
+        for key, value in (form_data or {}).items():
+            if isinstance(value, list):
+                post.setlist(key, [str(item) for item in value])
+            else:
+                post[key] = ("on" if value else "") if isinstance(value, bool) else str(value)
+
         post["action"] = action
-        post["post"] = "yes"
-        post.setlist("_selected_action", [str(pk) for pk in pks])
-        request = copy.copy(self.request)
-        request.POST = post  # type: ignore[assignment]
-        request.method = "POST"
-        collector = MessageCollector()
-        request._messages = collector  # type: ignore[attr-defined]
+        post["index"] = "0"
+        post.setlist(ACTION_CHECKBOX_NAME, selected)
+        if confirm:
+            post["post"] = "yes"
+
+        request = self._sub_request("POST", post=post)
         func = action_parts(actions[action])[0]
         try:
             response = func(model_admin, request, queryset)
         except ValidationError as exc:
             raise ToolError("; ".join(exc.messages)) from exc
 
-        messages = [{"level": m.level_tag or str(m.level), "message": str(m.message)} for m in collector]
-        result: dict[str, Any] = {
-            "model": model_admin.opts.label_lower,
-            "action": action,
-            "messages": messages,
-        }
+        result: dict[str, Any] = {"model": model_admin.opts.label_lower, "action": action, "status": "done"}
         if isinstance(response, HttpResponseRedirectBase):
-            result["redirect"] = response.url
+            result.update(status="redirect", redirect=response.url)
         elif isinstance(response, HttpResponseBase):
-            msg = "The action needs an interactive admin page and cannot run over MCP."
-            raise ToolError(msg, {"status_code": response.status_code, "messages": messages})
+            result.update(describe_response(response))
 
+        result["messages"] = self.messages.as_json()
         return result
+
+    def tool_autocomplete(self, model: str, field: str, term: str = "", page: int = 1) -> Any:
+        """Search the values a relation field accepts."""
+        model_admin = self._get_model_admin(model)
+        if not (
+            model_admin.has_add_permission(self.request) or model_admin.has_change_permission(self.request)
+        ):
+            raise PermissionDenied
+
+        if field in model_admin.get_autocomplete_fields(self.request):
+            params = QueryDict(mutable=True)
+            params.update(
+                {
+                    "app_label": model_admin.opts.app_label,
+                    "model_name": str(model_admin.opts.model_name),
+                    "field_name": field,
+                    "term": term,
+                    "page": str(page),
+                }
+            )
+            response = self.admin_site.autocomplete_view(self._sub_request("GET", get=params))
+            if response.status_code != 200:  # noqa: PLR2004
+                raise PermissionDenied
+
+            payload = json.loads(response.content)
+            return {
+                "results": [{"id": str(r["id"]), "text": str(r["text"])} for r in payload["results"]],
+                "more": bool(payload["pagination"]["more"]),
+            }
+
+        change = model_admin.has_change_permission(self.request)
+        form = self._form_class(model_admin, None, change=change)()
+        form_field = form.fields.get(field)
+        if not isinstance(form_field, ModelChoiceField | ModelMultipleChoiceField):
+            msg = f"{field!r} is not an editable relation field of {model_admin.opts.label_lower}."
+            raise ToolError(msg)
+
+        queryset = form_field.queryset
+        if queryset is None:
+            msg = f"{field!r} has no choices."
+            raise ToolError(msg)
+
+        remote_admin = self.admin_site._registry.get(queryset.model)
+        if remote_admin is not None and term:
+            queryset, may_have_duplicates = remote_admin.get_search_results(self.request, queryset, term)
+            if may_have_duplicates:
+                queryset = queryset.distinct()
+
+        if not queryset.ordered:
+            queryset = queryset.order_by("pk")
+
+        paginator = Paginator(queryset, AUTOCOMPLETE_PAGE_SIZE)
+        page_obj = paginator.get_page(page)
+        to_field = form_field.to_field_name or "pk"
+        return {
+            "results": [
+                {"id": str(getattr(obj, to_field)), "text": str(obj)} for obj in page_obj.object_list
+            ],
+            "more": page_obj.has_next(),
+        }
+
+    def tool_change_password(
+        self,
+        model: str,
+        pk: Any,
+        password1: str = "",
+        password2: str = "",
+        usable_password: bool = True,  # noqa: FBT001, FBT002
+    ) -> Any:
+        """Change a user's password like ``UserAdmin.user_change_password``."""
+        model_admin = self._get_model_admin(model)
+        form_class = getattr(model_admin, "change_password_form", None)
+        if form_class is None:
+            msg = "This model has no password change form."
+            raise ToolError(msg)
+
+        user = self._get_object(model_admin, pk)
+        if not model_admin.has_change_permission(self.request, user):
+            raise PermissionDenied
+
+        post = QueryDict(mutable=True)
+        post.update({"password1": password1, "password2": password2})
+        probe = form_class(user)
+        if "usable_password" in probe.fields:
+            post["usable_password"] = "true" if usable_password else "false"
+            if not usable_password:
+                post["unset-password"] = "1"
+
+        request = self._sub_request("POST", post=post)
+        form = form_class(user, request.POST)
+        if not form.is_valid():
+            msg = "The form is not valid."
+            raise ToolError(msg, form.errors.get_json_data())
+
+        user = form.save()
+        model_admin.log_change(request, user, model_admin.construct_change_message(request, form, None))
+        if hasattr(request, "session"):
+            update_session_auth_hash(request, form.user)
+
+        return {
+            "model": model_admin.opts.label_lower,
+            "pk": to_json(user.pk),
+            "str": str(user),
+            "usable_password": user.has_usable_password(),
+            "messages": self.messages.as_json(),
+        }
