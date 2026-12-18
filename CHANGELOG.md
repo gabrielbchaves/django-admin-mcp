@@ -16,5 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Authenticate with the admin session (CSRF-protected) or with opt-in hashed bearer tokens through a Django
   authentication backend.
 - Support custom `AdminSite` instances.
+- Generate per-model create, update and bulk edit tools whose input schemas come from the admin form fields,
+  including inlines, and declare an output schema for every tool.
+- Support inline formsets, file and image uploads, `save_as`, `prepopulated_fields`, `list_editable`,
+  `date_hierarchy` filters, autocomplete and raw id lookups, and the user password change form.
+- Return intermediate action pages for a confirmation step and file responses as base64 content.
+- Implement the MCP authorization spec: protected resource and authorization server metadata, dynamic client
+  registration, authorization code with PKCE through the admin login, rotating refresh tokens and revocation.
+- Add `mcp_urls()` to mount the endpoint, OAuth endpoints and `.well-known` documents.
 
 [Unreleased]: https://github.com/gabrielbchaves/django-admin-mcp/commits/main
