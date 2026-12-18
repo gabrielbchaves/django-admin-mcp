@@ -6,6 +6,9 @@ import uuid
 from collections.abc import Iterable
 from typing import Any
 
+from django.contrib.auth import get_user_model
+from django.contrib.auth.base_user import AbstractBaseUser
+from django.contrib.auth.hashers import UNUSABLE_PASSWORD_PREFIX, identify_hasher
 from django.db import models
 from django.db.models.fields.files import FieldFile
 from django.utils.functional import Promise
@@ -42,6 +45,29 @@ def to_json(value: Any) -> Any:  # noqa: C901
             result = strip_tags(str(value))
 
     return result
+
+
+def is_password_field(field: Any) -> bool:
+    """Whether ``field`` holds a user password hash, like ``display_for_field`` decides."""
+    model = getattr(field, "model", None)
+    return (
+        getattr(field, "name", None) == "password"
+        and isinstance(model, type)
+        and (issubclass(model, AbstractBaseUser) or issubclass(get_user_model(), model))
+    )
+
+
+def password_summary(value: Any) -> dict[str, str]:
+    """Describe a password hash without revealing it, like the admin password widget."""
+    if not value or not isinstance(value, str) or value.startswith(UNUSABLE_PASSWORD_PREFIX):
+        return {"status": "No password set."}
+
+    try:
+        summary = identify_hasher(value).safe_summary(value)
+    except ValueError:
+        return {"status": "Invalid password format or unknown hashing algorithm."}
+
+    return {str(key): str(item) for key, item in summary.items()}
 
 
 def field_value(obj: models.Model, field: models.Field[Any, Any]) -> Any:

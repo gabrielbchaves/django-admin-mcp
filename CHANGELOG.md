@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-18
+
+Security release following an audit. Run `python manage.py migrate` after upgrading and read the *Changed* section.
+
+### Security
+
+- Mask password hashes in `get_object` and `list_objects` like the admin does, instead of returning the full hash to any user who can view users.
+- `autocomplete` on `raw_id_fields` now requires view or change permission on the related model and only lists the related admin's `get_queryset`. Without that permission, searching a select field only matches the labels, not the related admin's `search_fields`.
+- `run_action` requires view or change permission on the model, like the admin change list, before running any action.
+- Creating users requires the change permission in addition to add, like `UserAdmin`'s add view.
+- Deleting or revoking an access token also revokes the refresh token issued with it, and revoking either token ends the whole authorization.
+- Bind OAuth codes, access tokens and refresh tokens to the MCP endpoint they were issued for, so a token for one admin site is rejected by another.
+- Never redirect to a client `redirect_uri` before a staff user is logged in, so the authorization endpoint cannot be used as an open redirector by self-registered clients.
+- Reject redirect URIs with credentials, backslashes or whitespace, and private-use schemes that are not in reverse-DNS form or carry an authority.
+- Presenting a rotated refresh token or a used authorization code again revokes every token of that authorization.
+- Protect the consent form with `csrf_protect` even when `CsrfViewMiddleware` is not installed.
+- Validate `redirect_uris` of OAuth clients edited in the admin, and never match a redirect URI against anything but a list.
+- Keep passwords, uploaded files and tokens out of Django error reports with `sensitive_variables` and `sensitive_post_parameters`.
+- Show only the host of the redirect URI on the consent page, and flag clients that registered themselves as unverified.
+- Pin GitHub Actions to commit SHAs, restrict workflow permissions and split the release workflow so that only the publish job can obtain a PyPI token.
+
+### Added
+
+- `mcp_has_permission(request, tool, obj=None)` hook on `ModelAdmin` and the `EXCLUDE_MODELS` and `EXCLUDE_TOOLS` settings to restrict what MCP exposes.
+- `cleanup_mcp_tokens` management command that deletes expired codes and tokens and self-registered clients that never obtained a token.
+- Admin actions to revoke every MCP token of a user or of an OAuth client.
+- `BASE_URL` setting to pin the OAuth issuer, resource and metadata URLs instead of deriving them from the `Host` header.
+- `OAUTH_GRANT_TTL` setting: an authorization now ends after 90 days however often it is refreshed.
+- `OAUTH_ALLOWED_REDIRECT_SCHEMES` setting to accept extra private-use redirect URI schemes at dynamic registration.
+- `create_mcp_token --resource`, `--any-resource` and `--no-expiry`.
+
+### Changed
+
+- A user's MCP tokens are revoked when their password is changed or disabled. Set `REVOKE_TOKENS_ON_PASSWORD_CHANGE` to `False` to keep them.
+- `create_mcp_token` tokens now expire in 90 days and only work on the `admin/mcp` endpoint by default. Tokens created before this release keep working on every endpoint.
+- Refresh tokens issued before this release keep working and are bound to the endpoint that refreshes them. Authorization codes pending during the upgrade are discarded.
+- Existing OAuth clients are marked as dynamically registered, and therefore shown as unverified and eligible for cleanup when unused. Uncheck the flag in the admin for clients you created by hand.
+- Dynamic registration no longer accepts redirect URIs such as `myapp://callback`; use a reverse-DNS scheme, list the scheme in `OAUTH_ALLOWED_REDIRECT_SCHEMES` or register the client in the admin.
+- The expiry of OAuth-issued access tokens is read-only in the admin.
+- Unexpected lookup, value and type errors in tools are reported with generic messages instead of the exception text.
+- Document that access rules implemented in overridden admin views are not applied by the tools.
+
+### Fixed
+
+- Answer `400` instead of `500` to deeply nested JSON bodies, malformed `client_id` values and oversized or malformed `code_challenge` values.
+- Send `Cache-Control: no-store` on every MCP response.
+- `change_password` with a bearer token no longer creates an empty session.
+
 ## [0.1.1] - 2026-12-18
 
 ### Fixed
@@ -34,6 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registration, authorization code with PKCE through the admin login, rotating refresh tokens and revocation.
 - Add `mcp_urls()` to mount the endpoint, OAuth endpoints and `.well-known` documents.
 
-[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/gabrielbchaves/django-mcp-admin/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/gabrielbchaves/django-mcp-admin/releases/tag/v0.1.0
