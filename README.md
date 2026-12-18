@@ -80,11 +80,13 @@ arguments are enums of the models the user may use it on, and the write tools ar
 
 - `per_model`: one `list_<app>_<model>`, `get_<app>_<model>` and `run_<app>_<model>_action` tool per model, so
   the model gets the whole admin context from `tools/list` without calling anything first:
-  - tool descriptions carry `verbose_name` / `verbose_name_plural`, the model docstring, the default ordering,
-    unique constraints and, for create/update, the readonly fields and why they are readonly;
+  - tool descriptions carry the `verbose_name` (or `verbose_name_plural`), the model label, the model
+    docstring, unique constraints, the default ordering (on `list_*`) and, for create/update, the readonly
+    fields and why they are readonly. A long docstring is published in full once per model, on its first tool
+    (`list_*`, else `get_*`, `create_*`, ...); the other tools carry its first paragraph and name that tool;
   - `list_*` inputs describe what `search` searches (`search_fields` with their lookups), every `list_filter`
     as a named property with its title and labelled choices, date hierarchy parameters, and `ordering` as an
-    enum of the sortable columns with their header labels;
+    enum of the sortable columns (`-` prefix for descending) with their header labels;
   - `list_*` outputs describe every column (header label, type, boolean columns); `get_*` outputs describe
     every change form field (type/format, `verbose_name` as title, `help_text` as description, labelled
     choices, nullability, relation target) and the inline rows;
@@ -98,8 +100,36 @@ arguments are enums of the models the user may use it on, and the write tools ar
 - `auto` (default): `per_model` while the `tools/list` payload stays under `MAX_TOOLS_LIST_BYTES`, `generic`
   otherwise.
 
-On the demo app, `tools/list` for a superuser is about 185 KB in `per_model` mode and 100 KB in `generic` mode.
 Shared reference schemas use `$defs`.
+
+### Size of `tools/list`
+
+MCP has no way to share a schema between tools, so the result envelope of every per-model tool is repeated.
+`OUTPUT_SCHEMA` decides how much of it is published:
+
+- `compact` (default): the output schemas keep their whole structure (types, `required`, enums) and
+  everything that comes from your models and admin (titles, help texts, labelled choices, relation targets,
+  readonly reasons, inlines). The envelope the library adds around them is described once, in the
+  `description` of the schema, instead of property by property.
+- `full`: every envelope property carries its own description, in every tool.
+- `none`: no `outputSchema`. Results are unchanged (`structuredContent` plus the JSON text). The `list_*` and
+  `get_*` descriptions gain a one-line summary of the returned fields (label, type, choices, relation target,
+  help text, readonly reason), and `describe_model` stays available in `per_model` mode for the full read
+  schema.
+
+Most MCP clients validate results against `outputSchema` but only show the model the tool name, description
+and `inputSchema`; clients that generate typed code from tools do use it. With `none`, what the returned fields
+mean reaches the model through the descriptions instead.
+
+`tools/list` of the demo app for a superuser (response bytes; tokens counted with `o200k_base`):
+
+| | 0.2.0 | `full` | `compact` | `none` |
+|---|---|---|---|---|
+| `per_model` | 185 KB / 39.6k | 165 KB / 37.8k | 135 KB / 32.1k | 74 KB / 17.7k |
+| `generic` | 100 KB / 21.4k | 92 KB / 21.0k | 86 KB / 20.2k | 38 KB / 9.0k |
+
+Responses are serialized without insignificant whitespace. `TOOLS_LIST_PAGE_SIZE` paginates `tools/list` with
+`nextCursor`; it is off by default because some clients only read the first page.
 
 Relations are always returned as `{"pk", "str", "model"}` and generic foreign keys as
 `{"model", "pk", "str"}`.
@@ -317,6 +347,8 @@ DJANGO_MCP_ADMIN = {
 | `EXCLUDE_TOOLS` | `[]` | Tools never exposed, by name or by kind (`create`, `update`, `bulk_edit`, `list`, `get`, `action`) |
 | `TOOL_MODE` | `"auto"` | `per_model`, `generic` or `auto` (see [Tool modes](#tool-modes)) |
 | `MAX_TOOLS_LIST_BYTES` | `300000` | In `auto` mode, largest `tools/list` payload before falling back to `generic` |
+| `OUTPUT_SCHEMA` | `"compact"` | `compact`, `full` or `none` (see [Size of `tools/list`](#size-of-toolslist)) |
+| `TOOLS_LIST_PAGE_SIZE` | `None` | Tools per `tools/list` page; `None` returns them all in one response |
 | `REVOKE_TOKENS_ON_PASSWORD_CHANGE` | `True` | Revoke a user's tokens when their password is changed or disabled |
 
 ## Protocol support

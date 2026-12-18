@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Smaller `tools/list`: on the demo app, 185 KB to 135 KB in `per_model` mode by default and to 74 KB without
+output schemas, with the model and admin documentation kept.
+
+### Added
+
+- `OUTPUT_SCHEMA` setting (`compact`, `full`, `none`, default `compact`). `compact` keeps the structure of the
+  output schemas and everything documented in the models and the admin, and describes the envelope the
+  library adds once per schema instead of once per property. `none` publishes no `outputSchema`: the `list_*`
+  and `get_*` descriptions summarise the returned fields instead and `describe_model` stays available in
+  `per_model` mode.
+- `TOOLS_LIST_PAGE_SIZE` setting: paginates `tools/list` with `nextCursor`. Off by default, because some
+  clients only read the first page.
+
+### Changed
+
+- JSON-RPC responses and the text content of tool results are serialized without insignificant whitespace and
+  without ASCII escapes (UTF-8).
+- The default output schemas no longer describe each envelope property; set `OUTPUT_SCHEMA` to `full` for the
+  0.2.0 schemas.
+- `ordering` of the `list_*` tools is an `enum` of the sortable columns, each with its `-` variant, instead of
+  a `oneOf` of labelled constants; header labels that differ from the column name are in its description.
+- The named filters of the `list_*` tools no longer repeat their title and parameter name in a description.
+- Per-model tool descriptions: the model label is part of the first sentence, the default ordering is only on
+  `list_*`, docstrings are whitespace-normalised, and a multi-paragraph docstring is published in full on one
+  tool per model while the others carry its first paragraph and name that tool.
+- Input schemas omit an empty `required`.
+- The `description` returned by `describe_model` has the docstring indentation removed.
+
 ## [0.2.0] - 2026-12-18
 
 Schema completeness: everything documented in the models, the `ModelAdmin` and the actions reaches the agent,
