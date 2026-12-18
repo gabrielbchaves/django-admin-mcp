@@ -1,12 +1,14 @@
 import contextlib
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
 from django.contrib import admin
 from django.contrib.admin import AdminSite
 from django.contrib.auth import authenticate
+from django.contrib.auth.decorators import login_not_required
 from django.core.exceptions import DisallowedHost
 from django.http import HttpRequest, HttpResponse, HttpResponseBase, JsonResponse
 from django.middleware.csrf import CsrfViewMiddleware
@@ -40,6 +42,11 @@ class AdminMCPView(View):
     admin_site: AdminSite = admin.site
     mcp_path: str | None = None
     http_method_names = ("post", "get", "delete", "options")
+
+    @classmethod
+    def as_view(cls, **initkwargs: Any) -> Callable[..., HttpResponseBase]:
+        """Return the view, exempt from ``LoginRequiredMiddleware`` since it handles authentication itself."""
+        return login_not_required(super().as_view(**initkwargs))
 
     def get(self, request: HttpRequest) -> HttpResponse:
         """No server-initiated SSE stream is offered."""

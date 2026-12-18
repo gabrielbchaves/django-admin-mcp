@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.contrib import admin
 from django.contrib.auth import get_backends
+from django.contrib.auth.decorators import login_not_required
 from django.contrib.auth.views import redirect_to_login
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect, JsonResponse
@@ -37,8 +38,11 @@ from .models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from django.contrib.admin import AdminSite
     from django.contrib.auth.base_user import AbstractBaseUser
+    from django.http import HttpResponseBase
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 FORBIDDEN_SCHEMES = {"javascript", "data", "file", "vbscript", "about", "blob"}
@@ -169,6 +173,11 @@ class OAuthView(View):
 
     admin_site: AdminSite = admin.site
     mcp_path: str = "admin/mcp"
+
+    @classmethod
+    def as_view(cls, **initkwargs: Any) -> Callable[..., HttpResponseBase]:
+        """Return the view, exempt from ``LoginRequiredMiddleware`` since it handles authentication itself."""
+        return login_not_required(super().as_view(**initkwargs))
 
     def endpoint(self, request: HttpRequest, name: str) -> str:
         """Return the absolute URL of an OAuth endpoint."""
